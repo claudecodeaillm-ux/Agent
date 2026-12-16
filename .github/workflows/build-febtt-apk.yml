@@ -1,0 +1,67 @@
+name: Build febtt ai APK
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'febtt-parts/**'
+      - 'febtt-capacitor.config.json'
+      - 'febtt-package.json'
+      - '.github/workflows/build-febtt-apk.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+
+      - name: Assemble febtt ai web assets
+        run: |
+          mkdir -p www-febtt
+          cat febtt-parts/part-*.b64 | base64 -d | gunzip > www-febtt/index.html
+          cp febtt-capacitor.config.json capacitor.config.json
+          cp febtt-package.json package.json
+          ls -l www-febtt/index.html
+
+      - name: Install dependencies
+        run: npm install
+
+      - name: Add Android platform
+        run: npx cap add android
+
+      - name: Sync web assets
+        run: npx cap sync android
+
+      - name: Build debug APK
+        working-directory: android
+        run: ./gradlew assembleDebug
+
+      - name: Rename APK
+        run: cp android/app/build/outputs/apk/debug/app-debug.apk febtt-ai.apk
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: febtt-ai-apk
+          path: febtt-ai.apk
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release delete febtt-apk-latest --yes --cleanup-tag || true
+          gh release create febtt-apk-latest febtt-ai.apk \
+            --title "febtt ai APK (최신)" \
+            --notes "디버그 서명 APK입니다. 안드로이드에서 다운로드해 설치하세요. 실존 인물이 아닌, 말투 스타일에서 영감받은 AI 캐릭터입니다."
