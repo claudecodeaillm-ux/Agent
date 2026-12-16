@@ -1,0 +1,1 @@
+{"dependencies":{"@capacitor/android":"^7.0.0","@capacitor/core":"^7.0.0","@capacitor/local-notifications":"^7.0.0"},"description":"드피 에이전트 - Liquid Glass 범용 채팅 AI 에이전트","devDependencies":{"@capacitor/cli":"^7.0.0"},"name":"depiy-agent","private":true,"version":"1.0.0"}
