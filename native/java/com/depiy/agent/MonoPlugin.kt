@@ -1,0 +1,201 @@
+package com.depiy.agent
+
+import android.content.ComponentName
+import android.content.Context
+import android.content.Intent
+import android.graphics.PixelFormat
+import android.net.Uri
+import android.os.Build
+import android.os.Handler
+import android.os.Looper
+import android.provider.Settings
+import android.view.Gravity
+import android.view.WindowManager
+import android.view.animation.DecelerateInterpolator
+import android.widget.TextView
+import com.getcapacitor.JSObject
+import com.getcapacitor.Plugin
+import com.getcapacitor.PluginCall
+import com.getcapacitor.PluginMethod
+import com.getcapacitor.annotation.CapacitorPlugin
+import org.json.JSONArray
+
+/**
+ * 모노드피 네이티브 플러그인.
+ *
+ * JS 사용법:
+ *   const Mono = window.Capacitor.Plugins.Mono;
+ *   await Mono.isAccessibilityEnabled();        // { enabled: boolean }
+ *   await Mono.openAccessibilitySettings();
+ *   await Mono.getScreenText();                 // { text: string, nodes: [...] }
+ *   await Mono.clickAt({ x: 540, y: 1200 });    // { ok: boolean }
+ *   await Mono.clickText({ text: "확인" });      // { ok, x, y }
+ *   await Mono.scroll({ direction: "down" });   // { ok }
+ *   await Mono.goBack();                        // { ok }
+ *   await Mono.showPickle({ x: 540, y: 1200 }); // { ok, overlay: boolean }
+ */
+@CapacitorPlugin(name = "Mono")
+class MonoPlugin : Plugin() {
+
+    private fun service(): MonoAccessibilityService? = MonoAccessibilityService.instance
+
+    private fun accessibilityEnabled(): Boolean {
+        if (service() != null) return true
+        val expected = ComponentName(context, MonoAccessibilityService::class.java)
+            .flattenToString()
+        val enabled = Settings.Secure.getString(
+            context.contentResolver,
+            Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES
+        ) ?: return false
+        return enabled.split(':').any { it.equals(expected, ignoreCase = true) }
+    }
+
+    @PluginMethod
+    fun isAccessibilityEnabled(call: PluginCall) {
+        call.resolve(JSObject().put("enabled", accessibilityEnabled()))
+    }
+
+    @PluginMethod
+    fun openAccessibilitySettings(call: PluginCall) {
+        val intent = Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        context.startActivity(intent)
+        call.resolve(JSObject().put("ok", true))
+    }
+
+    @PluginMethod
+    fun getScreenText(call: PluginCall) {
+        val svc = service()
+        if (svc == null) {
+            call.reject("접근성 서비스가 켜져 있지 않아요. openAccessibilitySettings로 설정을 열어 켜 주세요.")
+            return
+        }
+        val nodes: JSONArray = svc.screenNodes()
+        val ret = JSObject()
+            .put("text", svc.screenText())
+            .put("nodes", nodes)
+        call.resolve(ret)
+    }
+
+    @PluginMethod
+    fun clickAt(call: PluginCall) {
+        val svc = service() ?: return call.reject("접근성 서비스가 켜져 있지 않아요.")
+        val x = call.getFloat("x") ?: return call.reject("x가 필요해요.")
+        val y = call.getFloat("y") ?: return call.reject("y가 필요해요.")
+        svc.clickAt(x, y) { ok -> call.resolve(JSObject().put("ok", ok)) }
+    }
+
+    @PluginMethod
+    fun clickText(call: PluginCall) {
+        val svc = service() ?: return call.reject("접근성 서비스가 켜져 있지 않아요.")
+        val text = call.getString("text") ?: return call.reject("text가 필요해요.")
+        svc.clickText(text) { ok, x, y ->
+            call.resolve(JSObject().put("ok", ok).put("x", x).put("y", y))
+        }
+    }
+
+    @PluginMethod
+    fun scroll(call: PluginCall) {
+        val svc = service() ?: return call.reject("접근성 서비스가 켜져 있지 않아요.")
+        val direction = call.getString("direction") ?: "down"
+        svc.scroll(direction) { ok -> call.resolve(JSObject().put("ok", ok)) }
+    }
+
+    @PluginMethod
+    fun goBack(call: PluginCall) {
+        val svc = service() ?: return call.reject("접근성 서비스가 켜져 있지 않아요.")
+        call.resolve(JSObject().put("ok", svc.goBack()))
+    }
+
+    /**
+     * 피클 커서를 오버레이로 띄워 (x, y)까지 날아가 클릭하는 연출.
+     * "다른 앱 위에 표시" 권한이 없으면 권한 설정 화면을 열고 overlay:false로 응답한다.
+     */
+    @PluginMethod
+    fun showPickle(call: PluginCall) {
+        val x = call.getFloat("x") ?: return call.reject("x가 필요해요.")
+        val y = call.getFloat("y") ?: return call.reject("y가 필요해요.")
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && !Settings.canDrawOverlays(context)) {
+            val intent = Intent(
+                Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                Uri.parse("package:${context.packageName}")
+            ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            context.startActivity(intent)
+            call.resolve(JSObject().put("ok", false).put("overlay", false))
+            return
+        }
+
+        val act = activity ?: return call.reject("액티비티를 찾을 수 없어요.")
+        act.runOnUiThread {
+            try {
+                showPickleOverlay(act, x, y)
+                call.resolve(JSObject().put("ok", true).put("overlay", true))
+            } catch (e: Exception) {
+                call.reject("피클 오버레이 실패: ${e.message}")
+            }
+        }
+    }
+
+    private fun showPickleOverlay(ctx: Context, targetX: Float, targetY: Float) {
+        val wm = ctx.getSystemService(Context.WINDOW_SERVICE) as WindowManager
+        val pickle = TextView(ctx).apply {
+            text = "🥒"
+            textSize = 40f
+        }
+        val type = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+        } else {
+            @Suppress("DEPRECATION")
+            WindowManager.LayoutParams.TYPE_PHONE
+        }
+        val size = (64 * ctx.resources.displayMetrics.density).toInt()
+        val params = WindowManager.LayoutParams(
+            size, size, type,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE,
+            PixelFormat.TRANSLUCENT
+        ).apply {
+            gravity = Gravity.TOP or Gravity.START
+            // 화면 아래쪽에서 출발
+            this.x = (targetX - size / 2).toInt()
+            this.y = ctx.resources.displayMetrics.heightPixels
+        }
+        wm.addView(pickle, params)
+
+        val startY = params.y.toFloat()
+        val endY = targetY - size / 2
+        val durationMs = 550L
+        val startTime = System.currentTimeMillis()
+        val handler = Handler(Looper.getMainLooper())
+        val interpolator = DecelerateInterpolator()
+
+        fun frame() {
+            val elapsed = System.currentTimeMillis() - startTime
+            val t = (elapsed.toFloat() / durationMs).coerceIn(0f, 1f)
+            val eased = interpolator.getInterpolation(t)
+            params.y = (startY + (endY - startY) * eased).toInt()
+            // 도착 직전 살짝 눌리는 클릭 연출
+            val scale = if (t > 0.85f) 1f - (t - 0.85f) / 0.15f * 0.25f else 1f
+            pickle.scaleX = scale
+            pickle.scaleY = scale
+            try {
+                wm.updateViewLayout(pickle, params)
+            } catch (_: IllegalArgumentException) {
+                return // 이미 제거됨
+            }
+            if (t < 1f) {
+                handler.postDelayed({ frame() }, 16)
+            } else {
+                handler.postDelayed({
+                    try {
+                        wm.removeView(pickle)
+                    } catch (_: IllegalArgumentException) {
+                        // 이미 제거됨
+                    }
+                }, 250)
+            }
+        }
+        frame()
+    }
+}
