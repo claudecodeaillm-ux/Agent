@@ -1,0 +1,9 @@
+{
+  "appId": "com.depiy.febttai",
+  "appName": "febtt ai",
+  "webDir": "www-febtt",
+  "backgroundColor": "#111111",
+  "android": {
+    "allowMixedContent": false
+  }
+}
