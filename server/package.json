@@ -1,0 +1,1 @@
+{"dependencies":{"playwright":"^1.49.0"},"description":"모노드피 전용 리눅스 서버 - Playwright 브라우저 조종 API","engines":{"node":">=18"},"main":"index.js","name":"mono-depiy-server","private":true,"scripts":{"check":"node --check index.js","start":"node index.js"},"version":"1.0.0"}
