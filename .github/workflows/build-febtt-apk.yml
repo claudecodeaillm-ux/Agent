@@ -50,7 +50,11 @@ jobs:
         run: ./gradlew assembleDebug
 
       - name: Rename APK
-        run: cp android/app/build/outputs/apk/debug/app-debug.apk febtt-ai.apk
+        run: |
+          base64 -d signing/keystore.b64 > /tmp/depiy.p12
+          APKSIGNER=$(ls $ANDROID_HOME/build-tools/*/apksigner | sort -V | tail -1)
+          $APKSIGNER sign --ks /tmp/depiy.p12 --ks-pass pass:depiy2026 --ks-key-alias depiy --out febtt-ai.apk android/app/build/outputs/apk/debug/app-debug.apk
+          $APKSIGNER verify --print-certs febtt-ai.apk | head -3
 
       - uses: actions/upload-artifact@v4
         with:
