@@ -1,0 +1,38 @@
+name: Build Mono Depiy Linux
+on:
+  push:
+    branches: [main]
+    paths: ['electron/**', 'src-parts/**', '.github/workflows/build-linux.yml']
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - name: Assemble web assets
+        run: |
+          mkdir -p www
+          cat src-parts/part-*.b64 | base64 -d | gunzip > www/index.html
+          ls -l www/index.html
+      - name: Build AppImage
+        working-directory: electron
+        run: |
+          npm install
+          npx electron-builder --linux AppImage
+      - name: Rename
+        run: cp electron/dist/*.AppImage mono-depiy.AppImage
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mono-depiy-linux
+          path: mono-depiy.AppImage
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release delete linux-latest --yes --cleanup-tag || true
+          gh release create linux-latest mono-depiy.AppImage --title "모노드피 리눅스 (최신)" --notes "AppImage입니다. 실행 권한을 주고 실행하세요: chmod +x mono-depiy.AppImage && ./mono-depiy.AppImage"
