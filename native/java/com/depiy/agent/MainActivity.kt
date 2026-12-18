@@ -12,6 +12,7 @@ class MainActivity : BridgeActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         // 플러그인은 super.onCreate 전에 등록해야 한다 (Capacitor 공식 문서).
         registerPlugin(MonoPlugin::class.java)
+        registerPlugin(MonoWakePlugin::class.java)
         super.onCreate(savedInstanceState)
     }
 }
