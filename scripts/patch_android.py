@@ -3,7 +3,8 @@
 
 하는 일:
 1. AndroidManifest.xml에 권한(SYSTEM_ALERT_WINDOW, POST_NOTIFICATIONS)과
-   접근성 서비스 선언을 삽입한다.
+   접근성 서비스 선언을 삽입하고, 전용 서버(http://공인IP:8787) 연결을 위해
+   usesCleartextTraffic을 켠다. (안드로이드 9+는 기본으로 http를 막는다.)
 2. 생성된 MainActivity.java를 제거한다 (native의 MainActivity.kt와 중복 방지).
 3. Kotlin 플러그인을 gradle에 추가한다 (Capacitor 기본 템플릿은 Java 전용).
 
@@ -23,6 +24,9 @@ KOTLIN_VERSION = "2.0.21"
 PERMISSIONS = [
     "android.permission.SYSTEM_ALERT_WINDOW",
     "android.permission.POST_NOTIFICATIONS",
+    # 'hey mono' 웨이크워드/음성 명령용 마이크
+    "android.permission.RECORD_AUDIO",
+    "android.permission.MODIFY_AUDIO_SETTINGS",
 ]
 
 SERVICE_XML = """
@@ -54,6 +58,17 @@ def patch_manifest() -> None:
             )
             changed = True
             print(f"+ permission {perm}")
+
+    # 전용 리눅스 서버는 http://공인IP:8787 로 붙는다. 안드로이드 9+는
+    # cleartext(http)를 기본 차단하므로 매니페스트에서 허용해야 연결된다.
+    if "usesCleartextTraffic" not in text:
+        text = text.replace(
+            "<application",
+            '<application\n        android:usesCleartextTraffic="true"',
+            1,
+        )
+        changed = True
+        print("+ usesCleartextTraffic")
 
     if "MonoAccessibilityService" not in text:
         if "</application>" not in text:

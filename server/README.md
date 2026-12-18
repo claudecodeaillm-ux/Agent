@@ -36,13 +36,10 @@ Oracle은 두 군데를 열어야 해요.
 
 ### 2-2. 서버 내부 방화벽
 
-Oracle Ubuntu 이미지는 iptables가 기본으로 막고 있는 경우가 많아요.
-SSH 접속 후 아래를 실행해요.
-
-```bash
-sudo iptables -I INPUT -p tcp --dport 8787 -j ACCEPT
-sudo netfilter-persistent save   # 없으면: sudo apt install -y iptables-persistent 후 다시 실행
-```
+Oracle Ubuntu 이미지는 iptables가 기본으로 막고 있는 경우가 많은데,
+이건 `setup.sh`가 설치할 때 자동으로 열어 주고 재부팅 후에도 남게
+저장해요. 따로 실행할 건 없어요. (콘솔의 Security List 2-1만 직접
+열면 돼요.)
 
 ## 3. 서버 설치
 

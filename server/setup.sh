@@ -102,6 +102,20 @@ if command -v ufw >/dev/null 2>&1 && ufw status | grep -qi '^Status: active'; th
   ufw allow "$PORT/tcp" || true
 fi
 
+# Oracle Ubuntu 이미지는 iptables가 기본으로 막고 있어, ufw만으로는
+# 밖에서 접속이 안 된다. INPUT에 ACCEPT 규칙을 넣고 재부팅 후에도 남긴다.
+if command -v iptables >/dev/null 2>&1; then
+  if ! iptables -C INPUT -p tcp --dport "$PORT" -j ACCEPT 2>/dev/null; then
+    iptables -I INPUT -p tcp --dport "$PORT" -j ACCEPT || true
+  fi
+  if ! command -v netfilter-persistent >/dev/null 2>&1; then
+    apt-get install -y iptables-persistent || true
+  fi
+  if command -v netfilter-persistent >/dev/null 2>&1; then
+    netfilter-persistent save || true
+  fi
+fi
+
 echo "==> 상태 확인"
 sleep 2
 if curl -fsS "http://127.0.0.1:$PORT/health"; then
