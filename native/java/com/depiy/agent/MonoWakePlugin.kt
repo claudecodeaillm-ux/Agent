@@ -44,14 +44,52 @@ class MonoWakePlugin : Plugin() {
     override fun load() {
         super.load()
         MonoWakeService.onWake = { score ->
+            // 오버레이가 명령을 듣는 중이면 빈 wake 이벤트는 보내지 않음 (명령 확정 시 전달)
+            if (!MonoOverlay.showing) {
             val data = JSObject().put("command", "").put("score", score.toDouble()).put("model", "openwakeword")
             notifyListeners("wake", data)
             main.post {
                 try { bridge.webView.evaluateJavascript(
                     "window.dispatchEvent(new CustomEvent('mono:wake',{detail:{command:''}}));", null) } catch (e: Exception) {}
             }
+            }
+        }
+        MonoOverlay.onCommand = { command ->
+            val data = JSObject().put("command", command).put("score", 1.0).put("model", "overlay")
+            notifyListeners("wake", data)
+            val esc = command.replace("\\", "\\\\").replace("'", "\\'")
+            main.post {
+                try { bridge.webView.evaluateJavascript(
+                    "window.dispatchEvent(new CustomEvent('mono:wake',{detail:{command:'$esc'}}));", null) } catch (e: Exception) {}
+            }
         }
         injectWrapper()
+    }
+
+    /** 오버레이 권한 상태: { granted } */
+    @PluginMethod
+    fun overlayStatus(call: PluginCall) {
+        call.resolve(JSObject().put("granted", MonoOverlay.canDraw(context)))
+    }
+
+    /** 오버레이 권한 설정 화면 열기 (다른 앱 위에 표시) */
+    @PluginMethod
+    fun requestOverlay(call: PluginCall) {
+        MonoOverlay.requestPermission(context)
+        call.resolve(JSObject().put("ok", true)
+            .put("granted", MonoOverlay.canDraw(context)))
+    }
+
+    /** 오버레이 미리보기/테스트 */
+    @PluginMethod
+    fun showOverlay(call: PluginCall) {
+        if (!MonoOverlay.canDraw(context)) {
+            MonoOverlay.requestPermission(context)
+            call.reject("오버레이 권한이 필요해요. 설정에서 '다른 앱 위에 표시'를 허용해 주세요.")
+            return
+        }
+        MonoOverlay.show(context)
+        call.resolve(JSObject().put("ok", true))
     }
 
     /** 앱이 기대하는 window.MonoWake(listenOnce가 문자열 반환) 래퍼 주입 */
@@ -66,7 +104,10 @@ class MonoWakePlugin : Plugin() {
                 start: function(){ return p.start(); },
                 stop: function(){ return p.stop(); },
                 listenOnce: function(){ return p.listenOnce().then(function(r){ return (r && r.text) || ''; }); },
-                addListener: function(ev, fn){ return p.addListener(ev, fn); }
+                addListener: function(ev, fn){ return p.addListener(ev, fn); },
+                overlayStatus: function(){ return p.overlayStatus(); },
+                requestOverlay: function(){ return p.requestOverlay(); },
+                showOverlay: function(){ return p.showOverlay(); }
               };
             })();
         """.trimIndent()
@@ -221,6 +262,10 @@ class MonoWakePlugin : Plugin() {
 
     private fun startListening(call: PluginCall) {
         injectWrapper()
+        if (!MonoOverlay.canDraw(context)) {
+            // 다른 앱 위 오버레이를 쓰려면 권한 필요 -> 설정 화면 안내
+            MonoOverlay.requestPermission(context)
+        }
         // 상시 청취는 ForegroundService + openWakeWord(ONNX)가 담당
         val intent = android.content.Intent(context, MonoWakeService::class.java)
         if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {

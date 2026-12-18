@@ -1,0 +1,355 @@
+package com.depiy.agent
+
+import android.animation.ValueAnimator
+import android.content.Context
+import android.content.Intent
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.LinearGradient
+import android.graphics.Paint
+import android.graphics.PixelFormat
+import android.graphics.RectF
+import android.graphics.Shader
+import android.net.Uri
+import android.os.Build
+import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.provider.Settings
+import android.speech.RecognitionListener
+import android.speech.RecognizerIntent
+import android.speech.SpeechRecognizer
+import android.view.Gravity
+import android.view.View
+import android.view.WindowManager
+import android.view.animation.DecelerateInterpolator
+import android.widget.ImageView
+import android.widget.LinearLayout
+import android.widget.TextView
+import kotlin.math.sin
+
+/**
+ * 웨이크워드 감지 시 다른 앱 위에 뜨는 오버레이 UI.
+ * - 상단 Dynamic Island 알약 (검은 배경, 부엉이 아이콘, 파형, 상태 텍스트)
+ * - 화면 가장자리 주황색 Apple Intelligence 스타일 글로우 테두리
+ * - 화면 가운데 부엉이 아이콘 플로팅
+ * 표시 후 SpeechRecognizer로 명령을 듣고 onCommand로 전달한 뒤 사라진다.
+ */
+object MonoOverlay {
+
+    var onCommand: ((String) -> Unit)? = null
+    var onDismissed: (() -> Unit)? = null
+
+    private val main = Handler(Looper.getMainLooper())
+    private var wm: WindowManager? = null
+    private var glowView: GlowView? = null
+    private var islandView: LinearLayout? = null
+    private var islandText: TextView? = null
+    private var waveView: WaveView? = null
+    private var owlView: ImageView? = null
+    private var recognizer: SpeechRecognizer? = null
+    private var animators = mutableListOf<ValueAnimator>()
+    @Volatile var showing = false
+        private set
+
+    private const val ORANGE = 0xFFF8935F.toInt()
+
+    fun canDraw(context: Context): Boolean =
+        Build.VERSION.SDK_INT < Build.VERSION_CODES.M || Settings.canDrawOverlays(context)
+
+    /** 오버레이 권한 설정 화면 열기 */
+    fun requestPermission(context: Context) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && !Settings.canDrawOverlays(context)) {
+            val intent = Intent(
+                Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                Uri.parse("package:" + context.packageName)
+            ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            try { context.startActivity(intent) } catch (e: Exception) {}
+        }
+    }
+
+    private fun overlayType(): Int =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O)
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+        else
+            @Suppress("DEPRECATION") WindowManager.LayoutParams.TYPE_PHONE
+
+    private fun dp(context: Context, v: Int): Int =
+        (v * context.resources.displayMetrics.density).toInt()
+
+    /** 오버레이 표시 + 명령 청취 시작. 권한 없으면 false. */
+    fun show(context: Context) {
+        showing = true
+        main.post { showOnMain(context.applicationContext) }
+    }
+
+    private fun showOnMain(context: Context) {
+        if (islandView != null) return
+        if (!canDraw(context)) { showing = false; return }
+        val manager = context.getSystemService(Context.WINDOW_SERVICE) as WindowManager
+        wm = manager
+        showing = true
+
+        // 1) 가장자리 글로우 (전체 화면, 터치 통과)
+        val glow = GlowView(context)
+        glowView = glow
+        manager.addView(glow, WindowManager.LayoutParams(
+            WindowManager.LayoutParams.MATCH_PARENT,
+            WindowManager.LayoutParams.MATCH_PARENT,
+            overlayType(),
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+            PixelFormat.TRANSLUCENT
+        ))
+        glow.alpha = 0f
+        glow.animate().alpha(1f).setDuration(450).start()
+        startPulse(glow)
+
+        // 2) Dynamic Island 알약 (상단 중앙)
+        val island = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(context, 14), dp(context, 8), dp(context, 16), dp(context, 8))
+            background = android.graphics.drawable.GradientDrawable().apply {
+                shape = android.graphics.drawable.GradientDrawable.RECTANGLE
+                cornerRadius = dp(context, 28).toFloat()
+                setColor(Color.BLACK)
+                setStroke(dp(context, 1), 0x33F8935F)
+            }
+            elevation = dp(context, 8).toFloat()
+            setOnClickListener { dismiss() }
+        }
+        val owlSmall = ImageView(context).apply {
+            try { setImageDrawable(context.packageManager.getApplicationIcon(context.packageName)) } catch (e: Exception) {}
+            layoutParams = LinearLayout.LayoutParams(dp(context, 30), dp(context, 30))
+        }
+        island.addView(owlSmall)
+        val wave = WaveView(context).apply {
+            layoutParams = LinearLayout.LayoutParams(dp(context, 44), dp(context, 24)).apply {
+                leftMargin = dp(context, 10)
+            }
+        }
+        waveView = wave
+        island.addView(wave)
+        val text = TextView(context).apply {
+            setText("듣고 있어요")
+            setTextColor(Color.WHITE)
+            textSize = 15f
+            maxLines = 1
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { leftMargin = dp(context, 10) }
+        }
+        islandText = text
+        island.addView(text)
+        islandView = island
+        val islandParams = WindowManager.LayoutParams(
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            overlayType(),
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL,
+            PixelFormat.TRANSLUCENT
+        ).apply {
+            gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
+            y = dp(context, 12)
+        }
+        manager.addView(island, islandParams)
+        // 위에서 떨어지며 등장
+        island.translationY = -dp(context, 70).toFloat()
+        island.alpha = 0f
+        island.animate().translationY(0f).alpha(1f)
+            .setDuration(500).setInterpolator(DecelerateInterpolator()).start()
+        wave.start()
+
+        // 3) 화면 가운데 부엉이 플로팅
+        val owl = ImageView(context).apply {
+            try { setImageDrawable(context.packageManager.getApplicationIcon(context.packageName)) } catch (e: Exception) {}
+            layoutParams = WindowManager.LayoutParams(dp(context, 120), dp(context, 120))
+        }
+        owlView = owl
+        val owlParams = WindowManager.LayoutParams(
+            dp(context, 120), dp(context, 120),
+            overlayType(),
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE,
+            PixelFormat.TRANSLUCENT
+        ).apply { gravity = Gravity.CENTER }
+        manager.addView(owl, owlParams)
+        owl.alpha = 0f
+        owl.scaleX = 0.6f; owl.scaleY = 0.6f
+        owl.animate().alpha(1f).scaleX(1f).scaleY(1f)
+            .setDuration(550).setInterpolator(DecelerateInterpolator()).start()
+        // 둥실둥실
+        val bob = ValueAnimator.ofFloat(0f, 1f).apply {
+            duration = 1600
+            repeatCount = ValueAnimator.INFINITE
+            repeatMode = ValueAnimator.REVERSE
+            addUpdateListener { a ->
+                val t = a.animatedValue as Float
+                owl.translationY = (sin(t * Math.PI) * dp(context, 10)).toFloat()
+                owl.rotation = (sin(t * Math.PI * 2) * 4).toFloat()
+            }
+            start()
+        }
+        animators.add(bob)
+
+        startCommandListening(context)
+        // 안전장치: 12초 안에 끝나지 않으면 닫기
+        main.postDelayed({ if (showing) dismiss() }, 12000)
+    }
+
+    private fun startPulse(glow: GlowView) {
+        val pulse = ValueAnimator.ofFloat(0.55f, 1f).apply {
+            duration = 1100
+            repeatCount = ValueAnimator.INFINITE
+            repeatMode = ValueAnimator.REVERSE
+            addUpdateListener { a -> glow.intensity = a.animatedValue as Float; glow.invalidate() }
+            start()
+        }
+        animators.add(pulse)
+    }
+
+    private fun setIslandText(t: String) {
+        main.post { islandText?.text = t }
+    }
+
+    private fun startCommandListening(context: Context) {
+        if (!SpeechRecognizer.isRecognitionAvailable(context)) {
+            setIslandText("음성 인식을 쓸 수 없어요")
+            main.postDelayed({ dismiss() }, 2000)
+            return
+        }
+        try {
+            recognizer?.destroy()
+            recognizer = SpeechRecognizer.createSpeechRecognizer(context).apply {
+                setRecognitionListener(object : RecognitionListener {
+                    override fun onReadyForSpeech(params: Bundle?) {}
+                    override fun onBeginningOfSpeech() {}
+                    override fun onRmsChanged(rmsdB: Float) {
+                        waveView?.level = ((rmsdB + 2f) / 12f).coerceIn(0.1f, 1f)
+                    }
+                    override fun onBufferReceived(buffer: ByteArray?) {}
+                    override fun onEndOfSpeech() { setIslandText("생각 중…") }
+                    override fun onEvent(eventType: Int, params: Bundle?) {}
+                    override fun onError(error: Int) {
+                        setIslandText("못 들었어요")
+                        main.postDelayed({ dismiss() }, 1400)
+                    }
+                    override fun onPartialResults(partialResults: Bundle?) {
+                        val texts = partialResults
+                            ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                        texts?.firstOrNull()?.let { if (it.isNotBlank()) setIslandText(it) }
+                    }
+                    override fun onResults(results: Bundle?) {
+                        val texts = results
+                            ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                        val cmd = texts?.firstOrNull()?.trim().orEmpty()
+                        if (cmd.isNotEmpty()) {
+                            setIslandText(cmd)
+                            onCommand?.invoke(cmd)
+                            main.postDelayed({ dismiss() }, 2200)
+                        } else {
+                            setIslandText("못 들었어요")
+                            main.postDelayed({ dismiss() }, 1400)
+                        }
+                    }
+                })
+            }
+            val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+                putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+                putExtra(RecognizerIntent.EXTRA_LANGUAGE, "ko-KR")
+                putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
+                putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 3)
+                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 1400L)
+                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 900L)
+            }
+            recognizer?.startListening(intent)
+        } catch (e: Exception) {
+            setIslandText("음성 인식 오류")
+            main.postDelayed({ dismiss() }, 1600)
+        }
+    }
+
+    fun dismiss() {
+        main.post {
+            if (!showing) return@post
+            showing = false
+            animators.forEach { try { it.cancel() } catch (e: Exception) {} }
+            animators.clear()
+            waveView?.stop()
+            try { recognizer?.cancel(); recognizer?.destroy() } catch (e: Exception) {}
+            recognizer = null
+            val manager = wm
+            listOf<View?>(glowView, islandView, owlView).forEach { v ->
+                if (v != null) {
+                    v.animate().alpha(0f).setDuration(300).withEndAction {
+                        try { manager?.removeView(v) } catch (e: Exception) {}
+                    }.start()
+                }
+            }
+            glowView = null; islandView = null; owlView = null
+            islandText = null; waveView = null
+            onDismissed?.invoke()
+        }
+    }
+
+    /** 화면 가장자리 주황 글로우 테두리 */
+    class GlowView(context: Context) : View(context) {
+        var intensity = 1f
+        private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+        }
+        override fun onDraw(canvas: Canvas) {
+            super.onDraw(canvas)
+            val w = width.toFloat(); val h = height.toFloat()
+            if (w == 0f || h == 0f) return
+            // 여러 겹 그려서 글로우처럼
+            for (i in 6 downTo 1) {
+                val inset = i * 3f
+                paint.strokeWidth = 7f
+                paint.shader = LinearGradient(
+                    0f, 0f, w, h,
+                    intArrayOf(ORANGE, 0xFFFFC46B.toInt(), ORANGE, 0xFFFF7A45.toInt()),
+                    null, Shader.TileMode.CLAMP
+                )
+                paint.alpha = ((0.10f + 0.09f * (7 - i)) * intensity * 255).toInt().coerceIn(0, 255)
+                val rect = RectF(inset, inset, w - inset, h - inset)
+                canvas.drawRoundRect(rect, 64f, 64f, paint)
+            }
+        }
+    }
+
+    /** 파형 바 애니메이션 */
+    class WaveView(context: Context) : View(context) {
+        var level = 0.35f
+        private var phase = 0f
+        private var animator: ValueAnimator? = null
+        private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = ORANGE
+            strokeCap = Paint.Cap.ROUND
+        }
+        fun start() {
+            animator = ValueAnimator.ofFloat(0f, (Math.PI * 2).toFloat()).apply {
+                duration = 900
+                repeatCount = ValueAnimator.INFINITE
+                addUpdateListener { a -> phase = a.animatedValue as Float; invalidate() }
+                start()
+            }
+        }
+        fun stop() { animator?.cancel(); animator = null }
+        override fun onDraw(canvas: Canvas) {
+            super.onDraw(canvas)
+            val bars = 5
+            val bw = width / (bars * 2f)
+            paint.strokeWidth = bw * 0.9f
+            for (i in 0 until bars) {
+                val amp = (0.35f + 0.65f * kotlin.math.abs(sin(phase + i * 0.9f))) * level
+                val half = height / 2f * amp
+                val x = bw + i * bw * 2f
+                canvas.drawLine(x, height / 2f - half, x, height / 2f + half, paint)
+            }
+        }
+    }
+}

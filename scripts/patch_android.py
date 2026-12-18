@@ -124,6 +124,15 @@ def download_wake_models() -> None:
             continue
         urllib.request.urlretrieve(base + name, f)
         print(f"+ wake model {name} ({f.stat().st_size} bytes)")
+    # hey mono 커스텀 모델: 저장소의 native/wake/hey_mono.onnx.b64를 디코딩
+    import base64
+    src = ROOT / "native" / "wake" / "hey_mono.onnx.b64"
+    dst = dest / "hey_mono.onnx"
+    if src.exists():
+        dst.write_bytes(base64.b64decode(src.read_text(encoding="utf-8")))
+        print(f"+ wake model hey_mono.onnx ({dst.stat().st_size} bytes, 커스텀)")
+    else:
+        print("hey_mono.onnx.b64 없음: hey_jarvis 폴백 사용")
 
 
 def patch_gradle() -> None:

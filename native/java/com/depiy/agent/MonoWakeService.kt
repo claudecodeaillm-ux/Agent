@@ -123,14 +123,19 @@ class MonoWakeService : Service() {
             tg.startTone(ToneGenerator.TONE_PROP_BEEP, 120)
             Handler(Looper.getMainLooper()).postDelayed({ try { tg.release() } catch (e: Exception) {} }, 300)
         } catch (e: Exception) {}
-        // 앱 앞으로
-        try {
-            startActivity(
-                Intent(this, MainActivity::class.java).addFlags(
-                    Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
+        if (MonoOverlay.canDraw(this)) {
+            // 다른 앱 위 오버레이(Dynamic Island + 글로우 + 부엉이)로 명령 청취
+            MonoOverlay.show(this)
+        } else {
+            // 오버레이 권한이 없으면 앱을 앞으로
+            try {
+                startActivity(
+                    Intent(this, MainActivity::class.java).addFlags(
+                        Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
+                    )
                 )
-            )
-        } catch (e: Exception) {}
+            } catch (e: Exception) {}
+        }
         onWake?.invoke(score)
     }
 
