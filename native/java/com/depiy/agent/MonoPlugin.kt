@@ -24,7 +24,7 @@ import org.json.JSONArray
  * 모노드피 네이티브 플러그인.
  *
  * JS 사용법:
- *   const Mono = window.Capacitor.Plugins.Mono;
+ *   const Mono = window.Capacitor.Plugins.MonoPlugin;
  *   await Mono.isAccessibilityEnabled();        // { enabled: boolean }
  *   await Mono.openAccessibilitySettings();
  *   await Mono.getScreenText();                 // { text: string, nodes: [...] }
@@ -34,7 +34,7 @@ import org.json.JSONArray
  *   await Mono.goBack();                        // { ok }
  *   await Mono.showPickle({ x: 540, y: 1200 }); // { ok, overlay: boolean }
  */
-@CapacitorPlugin(name = "Mono")
+@CapacitorPlugin(name = "MonoPlugin")
 class MonoPlugin : Plugin() {
 
     private fun service(): MonoAccessibilityService? = MonoAccessibilityService.instance
