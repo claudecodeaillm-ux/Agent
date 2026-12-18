@@ -43,6 +43,14 @@ class MonoWakePlugin : Plugin() {
 
     override fun load() {
         super.load()
+        MonoWakeService.onWake = { score ->
+            val data = JSObject().put("command", "").put("score", score.toDouble()).put("model", "openwakeword")
+            notifyListeners("wake", data)
+            main.post {
+                try { bridge.webView.evaluateJavascript(
+                    "window.dispatchEvent(new CustomEvent('mono:wake',{detail:{command:''}}));", null) } catch (e: Exception) {}
+            }
+        }
         injectWrapper()
     }
 
@@ -213,17 +221,14 @@ class MonoWakePlugin : Plugin() {
 
     private fun startListening(call: PluginCall) {
         injectWrapper()
-        main.post {
-            if (!SpeechRecognizer.isRecognitionAvailable(context)) {
-                call.reject("이 기기에서 음성 인식을 쓸 수 없어요.")
-                return@post
-            }
-            if (!listening) {
-                listening = true
-                beginListening()
-            }
-            call.resolve(JSObject().put("ok", true))
+        // 상시 청취는 ForegroundService + openWakeWord(ONNX)가 담당
+        val intent = android.content.Intent(context, MonoWakeService::class.java)
+        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
+            context.startForegroundService(intent)
+        } else {
+            context.startService(intent)
         }
+        call.resolve(JSObject().put("ok", true))
     }
 
     @PluginMethod
@@ -231,6 +236,11 @@ class MonoWakePlugin : Plugin() {
         main.post {
             listening = false
             try { recognizer?.cancel() } catch (e: Exception) {}
+            try {
+                context.startService(
+                    android.content.Intent(context, MonoWakeService::class.java).setAction("STOP")
+                )
+            } catch (e: Exception) {}
             call.resolve(JSObject().put("ok", true))
         }
     }

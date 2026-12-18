@@ -27,6 +27,8 @@ PERMISSIONS = [
     # 'hey mono' 웨이크워드/음성 명령용 마이크
     "android.permission.RECORD_AUDIO",
     "android.permission.MODIFY_AUDIO_SETTINGS",
+    "android.permission.FOREGROUND_SERVICE",
+    "android.permission.FOREGROUND_SERVICE_MICROPHONE",
 ]
 
 SERVICE_XML = """
@@ -93,6 +95,37 @@ def remove_java_main_activity() -> None:
         print("경고: MainActivity.kt가 없어요. native/ 복사가 먼저 됐는지 확인하세요.")
 
 
+WAKE_SERVICE_XML = """
+        <service
+            android:name="com.depiy.agent.MonoWakeService"
+            android:exported="false"
+            android:foregroundServiceType="microphone" />
+"""
+
+
+def patch_wake_service() -> None:
+    text = MANIFEST.read_text(encoding="utf-8")
+    if "MonoWakeService" not in text:
+        text = text.replace("</application>", WAKE_SERVICE_XML + "    </application>", 1)
+        MANIFEST.write_text(text, encoding="utf-8")
+        print("+ MonoWakeService 선언")
+
+
+def download_wake_models() -> None:
+    """openWakeWord ONNX 모델을 릴리스에서 받아 assets/wake에 넣는다."""
+    import urllib.request
+    base = "https://github.com/dscripka/openWakeWord/releases/download/v0.5.1/"
+    dest = MAIN / "assets" / "wake"
+    dest.mkdir(parents=True, exist_ok=True)
+    for name in ["melspectrogram.onnx", "embedding_model.onnx", "hey_jarvis_v0.1.onnx"]:
+        f = dest / name
+        if f.exists() and f.stat().st_size > 100000:
+            print(f"wake model 이미 있음 {name}")
+            continue
+        urllib.request.urlretrieve(base + name, f)
+        print(f"+ wake model {name} ({f.stat().st_size} bytes)")
+
+
 def patch_gradle() -> None:
     # 루트 build.gradle: kotlin gradle plugin classpath
     if ROOT_GRADLE.exists():
@@ -134,6 +167,10 @@ def patch_gradle() -> None:
             text += "\nandroid {\n    kotlinOptions {\n        jvmTarget = '21'\n    }\n}\n"
             changed = True
             print("+ kotlinOptions jvmTarget 21")
+        if "onnxruntime-android" not in text:
+            text += "\ndependencies {\n    implementation 'com.microsoft.onnxruntime:onnxruntime-android:1.20.0'\n}\n"
+            changed = True
+            print("+ onnxruntime-android 의존성")
         if changed:
             APP_GRADLE.write_text(text, encoding="utf-8")
         else:
@@ -144,6 +181,8 @@ def main() -> None:
     if not MANIFEST.exists():
         sys.exit(f"{MANIFEST}가 없어요. npx cap add android를 먼저 실행하세요.")
     patch_manifest()
+    patch_wake_service()
+    download_wake_models()
     remove_java_main_activity()
     patch_gradle()
     print("patch_android 완료")
