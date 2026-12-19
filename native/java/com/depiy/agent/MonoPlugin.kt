@@ -115,6 +115,7 @@ class MonoPlugin : Plugin() {
         val ret = JSObject()
             .put("text", svc.screenText())
             .put("nodes", nodes)
+            .put("package", svc.activePackage())
             .put("width", w)
             .put("height", h)
         call.resolve(ret)
@@ -297,6 +298,18 @@ class MonoPlugin : Plugin() {
                 return
             }
             val pm = context.packageManager
+            /* 기기 설정("설정", "갤럭시 설정", "settings" …)은 화면의 '설정' 버튼과 상관없이
+               무조건 시스템 설정(com.android.settings)을 연다. */
+            if (MonoAccessibilityService.isSettingsRequest(raw)) {
+                try {
+                    context.startActivity(MonoAccessibilityService.settingsIntent(pm))
+                    call.resolve(JSObject().put("ok", true).put("packageName", "com.android.settings").put("label", "설정").put("via", "app"))
+                } catch (t: Throwable) {
+                    context.startActivity(MonoAccessibilityService.settingsActionIntent())
+                    call.resolve(JSObject().put("ok", true).put("packageName", "com.android.settings").put("label", "설정").put("via", "app-intent"))
+                }
+                return
+            }
             val hit = MonoAccessibilityService.findAppTarget(pm, raw)
             if (hit == null) {
                 call.resolve(JSObject().put("ok", false).put("reason", "not_found"))

@@ -46,22 +46,71 @@ class MonoAccessibilityService : AccessibilityService() {
             "gmail" to "지메일", "mail" to "메일", "playstore" to "플레이 스토어", "store" to "플레이 스토어"
         )
 
+        /** 자기 자신(모노드피) 패키지. 다른 앱을 찾다가 자기 자신을 여는 일이 없게 검색에서 뺀다. */
+        const val SELF_PACKAGE = "com.depiy.agent"
+
+        private fun normAppName(s: String) = s.lowercase().replace(" ", "").replace("_", "").replace("-", "")
+
+        /** 기기 설정을 뜻하는 이름들 (정규화 비교용) */
+        private val SETTINGS_NAMES: Set<String> = setOf(
+            "설정", "갤럭시설정", "삼성설정", "기기설정", "시스템설정", "폰설정", "휴대폰설정", "핸드폰설정",
+            "안드로이드설정", "디바이스설정", "settings", "setting", "systemsettings", "devicesettings"
+        )
+
+        /**
+         * "설정", "갤럭시 설정", "기기 설정 앱", "settings" 처럼 기기 설정을 여는 요청인지 판단한다.
+         * 이런 요청은 화면에 보이는 '설정' 버튼(모노드피 자체 설정 등)을 누르지 않고
+         * 무조건 안드로이드 시스템 설정(com.android.settings)을 연다.
+         */
+        fun isSettingsRequest(raw: String): Boolean {
+            val n = normAppName(raw.trim())
+            if (n.isEmpty()) return false
+            val core = n.removeSuffix("앱").removeSuffix("어플").removeSuffix("어플리케이션")
+            if (n in SETTINGS_NAMES || core in SETTINGS_NAMES) return true
+            if (core.contains("설정") && core.length <= 12 &&
+                (core.contains("갤럭시") || core.contains("기기") || core.contains("시스템") || core.contains("폰") ||
+                 core.contains("휴대폰") || core.contains("안드로이드") || core.contains("삼성") || core.contains("디바이스"))) return true
+            return false
+        }
+
+        /** 시스템 설정 인텐트: com.android.settings 런치 인텐트를 우선, 없으면 ACTION_SETTINGS */
+        fun settingsIntent(pm: PackageManager): Intent {
+            val launch = try { pm.getLaunchIntentForPackage("com.android.settings") } catch (t: Throwable) { null }
+            val intent = launch ?: Intent(android.provider.Settings.ACTION_SETTINGS)
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED)
+            return intent
+        }
+
+        /** ACTION_SETTINGS 폴백 인텐트 */
+        fun settingsActionIntent(): Intent =
+            Intent(android.provider.Settings.ACTION_SETTINGS)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED)
+
         /**
          * 설치된 런처 앱 목록에서 이름(한글/영문/별칭/부분일치)으로 (label, packageName, activityName) 을 찾는다.
          * Android 11+ 에서는 매니페스트 <queries> 에 MAIN/LAUNCHER 가 있어야 전체 목록이 보인다.
+         * - 기기 설정 요청은 무조건 com.android.settings 로 돌려준다.
+         * - 자기 자신(com.depiy.agent)은 검색 대상에서 제외한다.
          */
         fun findAppTarget(pm: PackageManager, raw: String): Triple<String, String, String>? {
             val name = raw.trim()
             if (name.isEmpty()) return null
+            if (isSettingsRequest(name)) {
+                val label = try {
+                    pm.getApplicationLabel(pm.getApplicationInfo("com.android.settings", 0)).toString()
+                } catch (t: Throwable) { "설정" }
+                return Triple(label.ifEmpty { "설정" }, "com.android.settings", "com.android.settings.Settings")
+            }
             val main = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
             val resolved = pm.queryIntentActivities(main, 0)
             val apps = ArrayList<Triple<String, String, String>>()
             for (ri in resolved) {
                 val ai = ri.activityInfo ?: continue
+                if (ai.packageName == SELF_PACKAGE) continue   /* 자기 자신은 다른 앱을 찾을 때 열지 않는다 */
                 val label = try { ri.loadLabel(pm).toString() } catch (e: Exception) { ai.packageName }
                 if (apps.none { it.second == ai.packageName }) apps.add(Triple(label, ai.packageName, ai.name))
             }
-            fun norm(s: String) = s.lowercase().replace(" ", "").replace("_", "").replace("-", "")
+            fun norm(s: String) = normAppName(s)
             val q = norm(name)
             val firstWord = norm(name.split(" ").firstOrNull() ?: name)
             val alias = ALIASES[q] ?: ALIASES[firstWord] ?: ALIASES.entries.firstOrNull {
@@ -90,7 +139,13 @@ class MonoAccessibilityService : AccessibilityService() {
      * @return Triple(ok, packageName, label)
      */
     fun launchApp(raw: String): Triple<Boolean, String, String> {
+        val wantsSettings = isSettingsRequest(raw)
         return try {
+            if (wantsSettings) {
+                /* 기기 설정 요청은 화면의 '설정' 버튼과 상관없이 시스템 설정을 바로 연다 */
+                startActivity(settingsIntent(packageManager))
+                return Triple(true, "com.android.settings", "설정")
+            }
             val hit = findAppTarget(packageManager, raw) ?: return Triple(false, "", "")
             val intent = packageManager.getLaunchIntentForPackage(hit.second)
                 ?: Intent().setClassName(hit.second, hit.third)
@@ -98,6 +153,13 @@ class MonoAccessibilityService : AccessibilityService() {
             startActivity(intent)
             Triple(true, hit.second, hit.first)
         } catch (t: Throwable) {
+            if (wantsSettings) {
+                /* 런치 인텐트가 실패하면 ACTION_SETTINGS 인텐트로 한 번 더 시도 */
+                try {
+                    startActivity(settingsActionIntent())
+                    return Triple(true, "com.android.settings", "설정")
+                } catch (t2: Throwable) {}
+            }
             Triple(false, "", "")
         }
     }
@@ -145,15 +207,23 @@ class MonoAccessibilityService : AccessibilityService() {
         }
     }
 
-    /** 현재 화면의 노드 트리를 JSON 배열로 반환한다. */
-    fun screenNodes(maxNodes: Int = 500): JSONArray {
+    /** 현재 화면의 노드 트리를 JSON 배열로 반환한다. (토큰 절약: 보이는 노드만·중복 제거·상한 160) */
+    fun screenNodes(maxNodes: Int = 160): JSONArray {
         val out = JSONArray()
         val root = rootInActiveWindow ?: return out
-        collect(root, out, maxNodes)
+        val (sw, sh) = screenBounds()
+        collect(root, out, maxNodes, HashSet(), sw, sh)
         return out
     }
 
-    private fun collect(node: AccessibilityNodeInfo, out: JSONArray, maxNodes: Int) {
+    /** 현재 포그라운드(활성 창) 패키지명. 모노드피 자신이면 "com.depiy.agent". */
+    fun activePackage(): String {
+        return try {
+            rootInActiveWindow?.packageName?.toString().orEmpty()
+        } catch (t: Throwable) { "" }
+    }
+
+    private fun collect(node: AccessibilityNodeInfo, out: JSONArray, maxNodes: Int, seen: MutableSet<String>, sw: Int, sh: Int) {
         if (out.length() >= maxNodes) return
         val isPw = try { node.isPassword } catch (t: Throwable) { false }
         val rawText = node.text?.toString()?.trim().orEmpty()
@@ -161,32 +231,42 @@ class MonoAccessibilityService : AccessibilityService() {
         // 비밀번호 입력칸은 실제 값을 절대 읽지 않고 마스킹한다 (모델·로그으로도 나가지 않게)
         val text = if (isPw) (if (rawText.isNotEmpty()) "[비밀번호]" else "") else rawText
         val desc = if (isPw) "" else rawDesc
-        if (text.isNotEmpty() || desc.isNotEmpty() || node.isClickable) {
+        val visible = try { node.isVisibleToUser } catch (t: Throwable) { true }
+        if (visible && (text.isNotEmpty() || desc.isNotEmpty() || node.isClickable)) {
             val bounds = Rect()
             node.getBoundsInScreen(bounds)
-            out.put(
-                JSONObject()
-                    .put("text", text)
-                    .put("description", desc)
-                    .put("className", node.className?.toString() ?: "")
-                    .put("packageName", node.packageName?.toString() ?: "")
-                    .put("clickable", node.isClickable)
-                    .put("enabled", node.isEnabled)
-                    .put("editable", node.isEditable)
-                    .put("password", isPw)
-                    .put("visible", node.isVisibleToUser)
-                    .put("x", bounds.centerX())
-                    .put("y", bounds.centerY())
-                    .put("left", bounds.left)
-                    .put("top", bounds.top)
-                    .put("right", bounds.right)
-                    .put("bottom", bounds.bottom)
-            )
+            val bw = bounds.width()
+            val bh = bounds.height()
+            /* 텍스트 없는 큰 클릭 컨테이너·화면 밖·0크기·중복 노드는 모델 토큰만 먹으므로 뺀다 */
+            val hugeEmptyContainer = text.isEmpty() && desc.isEmpty() && node.isClickable &&
+                sw > 0 && sh > 0 && bw.toLong() * bh.toLong() > sw.toLong() * sh.toLong() * 6L / 10L
+            val onScreen = bw > 0 && bh > 0 && bounds.right > 0 && bounds.bottom > 0 && bounds.left < sw && bounds.top < sh
+            val key = text + "|" + desc + "|" + bounds.left + "," + bounds.top + "," + bounds.right + "," + bounds.bottom
+            if (onScreen && !hugeEmptyContainer && seen.add(key)) {
+                out.put(
+                    JSONObject()
+                        .put("text", text)
+                        .put("description", desc)
+                        .put("className", node.className?.toString() ?: "")
+                        .put("packageName", node.packageName?.toString() ?: "")
+                        .put("clickable", node.isClickable)
+                        .put("enabled", node.isEnabled)
+                        .put("editable", node.isEditable)
+                        .put("password", isPw)
+                        .put("visible", true)
+                        .put("x", bounds.centerX())
+                        .put("y", bounds.centerY())
+                        .put("left", bounds.left)
+                        .put("top", bounds.top)
+                        .put("right", bounds.right)
+                        .put("bottom", bounds.bottom)
+                )
+            }
         }
         for (i in 0 until node.childCount) {
             if (out.length() >= maxNodes) return
             val child = node.getChild(i) ?: continue
-            collect(child, out, maxNodes)
+            collect(child, out, maxNodes, seen, sw, sh)
             @Suppress("DEPRECATION")
             if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) child.recycle()
         }

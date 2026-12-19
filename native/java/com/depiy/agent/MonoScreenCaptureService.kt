@@ -40,7 +40,7 @@ class MonoScreenCaptureService : Service() {
         const val EXTRA_DATA = "data"
         private const val CHANNEL_ID = "mono_screen"
         private const val NOTIF_ID = 4102
-        private const val MAX_SEND_WIDTH = 720
+        private const val MAX_SEND_WIDTH = 540
     }
 
     private var projection: MediaProjection? = null
@@ -126,7 +126,7 @@ class MonoScreenCaptureService : Service() {
 
         val (wPx, hPx) = screenSize()
         if (wPx <= 0 || hPx <= 0) return false
-        // 원본 해상도로 받아 두고, 캡처를 요청할 때만 720px 폭으로 줄여 보관한다.
+        // 원본 해상도로 받아 두고, 캡처를 요청할 때만 540px 폭으로 줄여 보관한다.
         width = wPx
         height = hPx
         val density = resources.displayMetrics.densityDpi
@@ -192,11 +192,11 @@ class MonoScreenCaptureService : Service() {
     }
 
     /**
-     * 최신 프레임을 최대 가로 720px JPEG base64로 돌려준다.
+     * 최신 프레임을 최대 가로 540px·품질 65 JPEG base64로 돌려준다. (토큰 절약)
      * 캡처 요청 직후 새 프레임이 들어오면 그 프레임을 쓰고, 화면이 정지 상태라
      * 새 프레임이 없으면 직전 프레임을 돌려준다. 첫 프레임 전이면 잠깐 기다린다.
      */
-    fun captureBase64(maxWidth: Int = MAX_SEND_WIDTH, quality: Int = 70): String? {
+    fun captureBase64(maxWidth: Int = MAX_SEND_WIDTH, quality: Int = 65): String? {
         val reqAt = System.currentTimeMillis()
         lastRequestAt = reqAt
         val hadFrame = latest != null
