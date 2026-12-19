@@ -216,6 +216,154 @@ def download_wake_models() -> None:
         print("hey_mono.onnx.b64 없음: hey_jarvis 폴백 사용")
 
 
+SHERPA_VERSION = "2.0.4"
+# ONNX Runtime 을 내부에 정적 링크한 AAR 을 쓴다.
+# (동적 AAR 은 arm64-v8a/libonnxruntime.so 를 들어 있는데, 웨이크워드용
+#  com.microsoft.onnxruntime:onnxruntime-android:1.20.0 의 같은 이름 라이브러리와 충돌한다)
+SHERPA_AAR_URL = (
+    f"https://github.com/k2-fsa/sherpa-onnx/releases/download/v{SHERPA_VERSION}/"
+    f"sherpa-onnx-static-link-onnxruntime-{SHERPA_VERSION}.aar"
+)
+SHERPA_JVM_JAR_URL = (
+    f"https://github.com/k2-fsa/sherpa-onnx/releases/download/v{SHERPA_VERSION}/"
+    f"sherpa-onnx-jvm-{SHERPA_VERSION}.jar"
+)
+SHERPA_NATIVE_JAR_URL = (
+    f"https://github.com/k2-fsa/sherpa-onnx/releases/download/v{SHERPA_VERSION}/"
+    f"sherpa-onnx-native-lib-linux-x64-{SHERPA_VERSION}.jar"
+)
+# Whisper-tiny 다국어(한국어+영어) int8 모델 — 약 103MB (encoder 12.9MB + decoder 89.9MB + tokens 0.8MB)
+WHISPER_TINY_URL = (
+    "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/"
+    "sherpa-onnx-whisper-tiny.tar.bz2"
+)
+WHISPER_TINY_FILES = ["tiny-encoder.int8.onnx", "tiny-decoder.int8.onnx", "tiny-tokens.txt"]
+WHISPER_TINY_MIN_SIZE = {
+    "tiny-encoder.int8.onnx": 12_000_000,
+    "tiny-decoder.int8.onnx": 85_000_000,
+    "tiny-tokens.txt": 700_000,
+}
+
+
+def _sherpa_cache_dir() -> pathlib.Path:
+    import os
+    d = os.environ.get("MONO_SHERPA_CACHE") or os.environ.get("SHERPA_CACHE") or os.path.expanduser("~/.cache/mono-sherpa")
+    p = pathlib.Path(d)
+    p.mkdir(parents=True, exist_ok=True)
+    return p
+
+
+def _fetch(url: str, dest: pathlib.Path, min_size: int) -> None:
+    import urllib.request
+    if dest.exists() and dest.stat().st_size >= min_size:
+        print(f"sherpa cache hit: {dest.name} ({dest.stat().st_size} bytes)")
+        return
+    tmp = dest.with_suffix(dest.suffix + ".part")
+    print(f"+ downloading {url} -> {dest}")
+    urllib.request.urlretrieve(url, tmp)
+    if tmp.stat().st_size < min_size:
+        tmp.unlink(missing_ok=True)
+        raise RuntimeError(f"download too small: {dest.name} ({min_size} bytes expected)")
+    tmp.replace(dest)
+    print(f"+ downloaded {dest.name} ({dest.stat().st_size} bytes)")
+
+
+def _ensure_whisper_model(cache: pathlib.Path) -> pathlib.Path:
+    """Whisper-tiny int8 모델 3개를 캐시에 푼다(tar.bz2 → 파일 3개, 끝나면 tar 삭제)."""
+    import tarfile
+    import shutil
+    model_dir = cache / "whisper-tiny"
+    model_dir.mkdir(parents=True, exist_ok=True)
+    if all((model_dir / n).exists() and (model_dir / n).stat().st_size >= WHISPER_TINY_MIN_SIZE[n] for n in WHISPER_TINY_FILES):
+        print(f"sherpa cache hit: whisper-tiny ({sum((model_dir / n).stat().st_size for n in WHISPER_TINY_FILES)} bytes)")
+        return model_dir
+    tar_path = cache / "sherpa-onnx-whisper-tiny.tar.bz2"
+    _fetch(WHISPER_TINY_URL, tar_path, 100_000_000)
+    print("+ extracting whisper-tiny model files...")
+    found = set()
+    with tarfile.open(tar_path, "r:bz2") as tf:
+        for member in tf:
+            base = pathlib.Path(member.name).name
+            if base in WHISPER_TINY_FILES and member.isfile():
+                src = tf.extractfile(member)
+                if src is None:
+                    continue
+                out_tmp = model_dir / (base + ".part")
+                with open(out_tmp, "wb") as f:
+                    shutil.copyfileobj(src, f)
+                out_tmp.replace(model_dir / base)
+                found.add(base)
+    missing = [n for n in WHISPER_TINY_FILES if n not in found]
+    if missing:
+        raise RuntimeError(f"whisper model files missing in archive: {missing}")
+    for n in WHISPER_TINY_FILES:
+        if (model_dir / n).stat().st_size < WHISPER_TINY_MIN_SIZE[n]:
+            raise RuntimeError(f"whisper model file too small: {n}")
+    tar_path.unlink(missing_ok=True)
+    print("+ whisper-tiny extracted: " + ", ".join(f"{n}={ (model_dir / n).stat().st_size }" for n in WHISPER_TINY_FILES))
+    return model_dir
+
+
+def download_sherpa() -> None:
+    """Sherpa-ONNX Android AAR + Whisper-tiny 모델을 준비한다.
+
+    - AAR/JVM jar 는 ~/.cache/mono-sherpa 에 캐시(CI: actions/cache)하고
+      android/app/libs, android/app/testLibs 로 복사한다.
+    - 모델은 assets/sherpa/whisper-tiny 로 복사해 APK 에 포함한다.
+    """
+    import shutil
+    cache = _sherpa_cache_dir()
+    aar = cache / f"sherpa-onnx-static-link-onnxruntime-{SHERPA_VERSION}.aar"
+    _fetch(SHERPA_AAR_URL, aar, 35_000_000)
+    libs = ROOT / "android" / "app" / "libs"
+    libs.mkdir(parents=True, exist_ok=True)
+    dest_aar = libs / f"sherpa-onnx-{SHERPA_VERSION}.aar"
+    shutil.copyfile(aar, dest_aar)
+    print(f"+ app/libs/{dest_aar.name} ({dest_aar.stat().st_size} bytes, static onnxruntime)")
+
+    # JVM 단위 테스트용(리눅스 x64 네이티브가 들어 있는 jar) — APK 에는 들어가지 않는다(testLibs).
+    test_libs = ROOT / "android" / "app" / "testLibs"
+    test_libs.mkdir(parents=True, exist_ok=True)
+    jvm_jar = cache / f"sherpa-onnx-jvm-{SHERPA_VERSION}.jar"
+    native_jar = cache / f"sherpa-onnx-native-lib-linux-x64-{SHERPA_VERSION}.jar"
+    _fetch(SHERPA_JVM_JAR_URL, jvm_jar, 100_000)
+    _fetch(SHERPA_NATIVE_JAR_URL, native_jar, 8_000_000)
+    shutil.copyfile(jvm_jar, test_libs / jvm_jar.name)
+    shutil.copyfile(native_jar, test_libs / native_jar.name)
+    print(f"+ app/testLibs/{jvm_jar.name}, {native_jar.name}")
+
+    model_dir = _ensure_whisper_model(cache)
+    dest = MAIN / "assets" / "sherpa" / "whisper-tiny"
+    dest.mkdir(parents=True, exist_ok=True)
+    for name in WHISPER_TINY_FILES:
+        src = model_dir / name
+        dst = dest / name
+        if dst.exists() and dst.stat().st_size == src.stat().st_size:
+            print(f"assets whisper model 이미 있음 {name}")
+            continue
+        shutil.copyfile(src, dst)
+        print(f"+ assets/sherpa/whisper-tiny/{name} ({dst.stat().st_size} bytes)")
+
+
+def copy_unit_tests() -> None:
+    """native/test 의 Kotlin 단위 테스트와 WAV 샘플을 android/app/src/test 로 복사한다."""
+    import shutil
+    src_root = ROOT / "native" / "test"
+    if not src_root.exists():
+        print("native/test 없음: 단위 테스트 건너뜀")
+        return
+    dst_root = ROOT / "android" / "app" / "src" / "test"
+    n = 0
+    for p in src_root.rglob("*"):
+        if p.is_file():
+            rel = p.relative_to(src_root)
+            out = dst_root / rel
+            out.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(p, out)
+            n += 1
+    print(f"+ unit tests {n}개 복사 (android/app/src/test)")
+
+
 def patch_gradle() -> None:
     # 루트 build.gradle: kotlin gradle plugin classpath
     if ROOT_GRADLE.exists():
@@ -261,6 +409,32 @@ def patch_gradle() -> None:
             text += "\ndependencies {\n    implementation 'com.microsoft.onnxruntime:onnxruntime-android:1.20.0'\n}\n"
             changed = True
             print("+ onnxruntime-android 의존성")
+        if "sherpa-onnx-" not in text:
+            # AAR 은 app/libs 에, JVM 테스트용 jar 는 app/testLibs 에 둔다(APK 에 jar 포함 안 됨)
+            text += (
+                "\ndependencies {\n"
+                "    implementation(name: 'sherpa-onnx-" + SHERPA_VERSION + "', ext: 'aar')\n"
+                "    testImplementation fileTree(dir: 'testLibs', include: ['*.jar'])\n"
+                "}\n"
+            )
+            changed = True
+            print("+ sherpa-onnx AAR / JVM test jars 의존성")
+        if "abiFilters" not in text:
+            # sherpa-onnx AAR 은 4개 ABI 를 모두 들고 있다. 실제 기기(arm64)만 남겨 APK 를 가볍게.
+            text += "\nandroid {\n    defaultConfig {\n        ndk {\n            abiFilters 'arm64-v8a'\n        }\n    }\n}\n"
+            changed = True
+            print("+ abiFilters arm64-v8a")
+        if "pickFirsts" not in text:
+            # x86 용 libonnxruntime.so 는 sherpa AAR(정적 링크판이 x86 만 동적)과
+            # onnxruntime-android 1.20 둘 다 들어 있지만, abiFilters 로 arm64-v8a 만 패키징되므로
+            # 병합 단계의 중복 오류만 피한다.
+            text += (
+                "\nandroid {\n    packagingOptions {\n        jniLibs {\n"
+                "            pickFirsts += ['lib/x86/libonnxruntime.so']\n"
+                "        }\n    }\n}\n"
+            )
+            changed = True
+            print("+ packagingOptions pickFirsts x86 libonnxruntime")
         if changed:
             APP_GRADLE.write_text(text, encoding="utf-8")
         else:
@@ -274,6 +448,8 @@ def main() -> None:
     apply_resources()
     patch_wake_service()
     download_wake_models()
+    download_sherpa()
+    copy_unit_tests()
     remove_java_main_activity()
     patch_gradle()
     print("patch_android 완료")
