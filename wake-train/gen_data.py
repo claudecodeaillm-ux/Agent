@@ -18,7 +18,8 @@ def embeddings_batch(audio):
     prev_tail = np.zeros(480, np.float32)
     for start in range(0, len(audio) - 1279, 1280):
         frame = audio[start:start+1280]
-        frames.append(np.concatenate([prev_tail, frame]))
+        # openWakeWord 공식 규격: melspectrogram.onnx 에는 16-bit PCM 범위(float, ±32768)로 넣는다.
+        frames.append((np.concatenate([prev_tail, frame]) * 32768.0).astype(np.float32))
         prev_tail = frame[-480:]
     if not frames:
         return np.zeros((0, 96), np.float32)

@@ -11,12 +11,13 @@ class WakeFeatures:
         self.emb = ort.InferenceSession(f"{model_dir}/embedding_model.onnx", opts, providers=["CPUExecutionProvider"])
 
     def mel_frames(self, audio):
-        """audio: float32 -1..1, 16kHz. 1280 프레임 단위, lookback 480. -> (T,32) 정규화됨"""
+        """audio: float32 -1..1, 16kHz. 1280 프레임 단위, lookback 480. -> (T,32) 정규화됨
+        openWakeWord 공식 규격대로 melspectrogram.onnx 에는 16-bit PCM 범위(float, ±32768)로 넣는다."""
         rows = []
         prev_tail = np.zeros(480, dtype=np.float32)
         for start in range(0, len(audio) - 1279, 1280):
             frame = audio[start:start+1280]
-            inp = np.concatenate([prev_tail, frame]).astype(np.float32)
+            inp = (np.concatenate([prev_tail, frame]) * 32768.0).astype(np.float32)
             prev_tail = frame[-480:]
             mel = self.mel.run(None, {self.mel.get_inputs()[0].name: inp.reshape(1, -1)})[0]
             mel = mel.reshape(-1, 32) / 10.0 + 2.0
