@@ -23,15 +23,23 @@ jobs:
         run: npm install
       - name: Add Android platform
         run: npx cap add android
+      - name: Cache sherpa-onnx (AAR + Whisper-tiny model)
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/mono-sherpa
+          key: mono-sherpa-2.0.4-static-whisper-tiny-int8-v1
       - name: Inject native code
         run: |
           if [ -d native ]; then cp -r native/* android/app/src/main/ || true; fi
-          python3 scripts/patch_android.py || true
+          python3 scripts/patch_android.py
       - name: Sync web assets
         run: npx cap sync android
       - name: Build debug APK
         working-directory: android
         run: ./gradlew assembleDebug
+      - name: Run unit tests (Sherpa-ONNX Whisper + Shazam signature/client)
+        working-directory: android
+        run: ./gradlew :app:testDebugUnitTest --info
       - name: Restore signing keystore (from GitHub Secrets)
         env:
           SIGNING_KEYSTORE_B64: ${{ secrets.SIGNING_KEYSTORE_B64 }}
