@@ -52,13 +52,19 @@ SERVICE_XML = """
 
 # Android 11+ (targetSdk 30+)에서 SpeechRecognizer를 쓰려면 이 쿼리가 없으면
 # isRecognitionAvailable()이 false를 돌려주고 음성 인식(hey mono 명령 청취, 마이크 버튼)이 막힌다.
+# MAIN/LAUNCHER 쿼리가 없으면 PackageManager.queryIntentActivities 가 설치된 앱 목록을
+# 못 돌려줘 launchApp(앱 이름으로 바로 실행)이 '설정'·'카메라' 같은 앱을 못 찾는다.
+LAUNCHER_QUERY_XML = """        <intent>
+            <action android:name="android.intent.action.MAIN" />
+            <category android:name="android.intent.category.LAUNCHER" />
+        </intent>
+"""
+
 QUERIES_XML = """    <queries>
         <intent>
             <action android:name="android.speech.RecognitionService" />
         </intent>
-    </queries>
-
-"""
+""" + LAUNCHER_QUERY_XML + "    </queries>\n\n"
 
 
 def patch_manifest() -> None:
@@ -93,15 +99,56 @@ def patch_manifest() -> None:
         changed = True
         print("+ accessibility service")
 
-    if "android.speech.RecognitionService" not in text:
-        text = text.replace("<application", QUERIES_XML + "    <application", 1)
+    queries_match = re.search(r"<queries>.*?</queries>", text, re.S)
+    if queries_match is None or "android.speech.RecognitionService" not in queries_match.group(0):
+        if queries_match is None:
+            text = text.replace("<application", QUERIES_XML + "    <application", 1)
+            changed = True
+            print("+ queries (android.speech.RecognitionService, MAIN/LAUNCHER)")
+        else:
+            # 기존 <queries> 블록에 음성 인식 쿼리 추가
+            block = queries_match.group(0)
+            new_block = block.replace(
+                "</queries>",
+                '    <intent>\n            <action android:name="android.speech.RecognitionService" />\n        </intent>\n    </queries>',
+                1,
+            )
+            text = text[:queries_match.start()] + new_block + text[queries_match.end():]
+            changed = True
+            print("+ queries (android.speech.RecognitionService)")
+    # 앱 목록 쿼리(MAIN/LAUNCHER): <queries> 안에 있어야만 launchApp 이 설치 앱을 찾는다.
+    # (앱 본문의 MAIN 액티비티 인텐트 필터와 문자열이 겹치므로 반드시 <queries> 블록 안에서만 확인)
+    queries_match = re.search(r"<queries>.*?</queries>", text, re.S)
+    if queries_match is not None and "android.intent.action.MAIN" not in queries_match.group(0):
+        block = queries_match.group(0)
+        new_block = block.replace("</queries>", LAUNCHER_QUERY_XML + "    </queries>", 1)
+        text = text[:queries_match.start()] + new_block + text[queries_match.end():]
         changed = True
-        print("+ queries (android.speech.RecognitionService)")
+        print("+ queries (MAIN/LAUNCHER)")
 
     if changed:
         MANIFEST.write_text(text, encoding="utf-8")
     else:
         print("manifest: 이미 패치됨")
+
+
+def apply_resources() -> None:
+    """native/res 의 아이콘·핀 커서·xml 을 res 폴더에 덮어쓴다(멱등)."""
+    import shutil
+    src = ROOT / "native" / "res"
+    dst = MAIN / "res"
+    if not src.exists():
+        print("경고: native/res 가 없어요")
+        return
+    n = 0
+    for p in src.rglob("*"):
+        if p.is_file():
+            rel = p.relative_to(src)
+            out = dst / rel
+            out.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(p, out)
+            n += 1
+    print(f"+ resources {n}개 덮어씀 (앱 아이콘·핀 커서 포함)")
 
 
 def remove_java_main_activity() -> None:
@@ -224,6 +271,7 @@ def main() -> None:
     if not MANIFEST.exists():
         sys.exit(f"{MANIFEST}가 없어요. npx cap add android를 먼저 실행하세요.")
     patch_manifest()
+    apply_resources()
     patch_wake_service()
     download_wake_models()
     remove_java_main_activity()
