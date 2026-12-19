@@ -29,6 +29,8 @@ PERMISSIONS = [
     "android.permission.MODIFY_AUDIO_SETTINGS",
     "android.permission.FOREGROUND_SERVICE",
     "android.permission.FOREGROUND_SERVICE_MICROPHONE",
+    # 화면 조작 연속 실행(백그라운드 펌프) 중 CPU 잠을 방지
+    "android.permission.WAKE_LOCK",
     # 화면 조작 세션 MediaProjection 캡처
     "android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION",
 ]
