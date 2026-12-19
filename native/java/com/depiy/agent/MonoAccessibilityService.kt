@@ -2,19 +2,32 @@ package com.depiy.agent
 
 import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.GestureDescription
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Intent
+import android.content.pm.PackageManager
 import android.graphics.Path
 import android.graphics.Rect
 import android.os.Build
+import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import org.json.JSONArray
 import org.json.JSONObject
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * 모노드피 화면 조작 서비스.
  *
  * 사용자가 안드로이드 설정 > 접근성에서 직접 켜야 동작한다.
  * 플러그인(MonoPlugin)이 정적 [instance]를 통해 호출한다.
+ *
+ * 클릭은 두 가지를 모두 쓴다:
+ *  1) dispatchGesture 로 실제 손가락 탭 (70ms, 화면 밖 좌표는 보정) — WebView/Compose/삼성 앱에서 가장 잘 먹는다.
+ *  2) 실패/취소되면 노드의 ACTION_CLICK 으로 폴백.
  */
 class MonoAccessibilityService : AccessibilityService() {
 
@@ -22,7 +35,75 @@ class MonoAccessibilityService : AccessibilityService() {
         @Volatile
         var instance: MonoAccessibilityService? = null
             private set
+
+        /** 영문/줄임말 → 실제 앱 이름(한글) */
+        private val ALIASES: Map<String, String> = mapOf(
+            "settings" to "설정", "camera" to "카메라", "instagram" to "인스타그램", "insta" to "인스타그램",
+            "youtube" to "유튜브", "kakaotalk" to "카카오톡", "kakao" to "카카오톡", "gallery" to "갤러리",
+            "photos" to "갤러리", "phone" to "전화", "dialer" to "전화", "message" to "메시지", "messages" to "메시지",
+            "sms" to "메시지", "clock" to "시계", "alarm" to "시계", "calendar" to "캘린더", "maps" to "지도",
+            "map" to "지도", "naver" to "네이버", "chrome" to "크롬", "browser" to "인터넷", "calculator" to "계산기",
+            "gmail" to "지메일", "mail" to "메일", "playstore" to "플레이 스토어", "store" to "플레이 스토어"
+        )
+
+        /**
+         * 설치된 런처 앱 목록에서 이름(한글/영문/별칭/부분일치)으로 (label, packageName, activityName) 을 찾는다.
+         * Android 11+ 에서는 매니페스트 <queries> 에 MAIN/LAUNCHER 가 있어야 전체 목록이 보인다.
+         */
+        fun findAppTarget(pm: PackageManager, raw: String): Triple<String, String, String>? {
+            val name = raw.trim()
+            if (name.isEmpty()) return null
+            val main = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+            val resolved = pm.queryIntentActivities(main, 0)
+            val apps = ArrayList<Triple<String, String, String>>()
+            for (ri in resolved) {
+                val ai = ri.activityInfo ?: continue
+                val label = try { ri.loadLabel(pm).toString() } catch (e: Exception) { ai.packageName }
+                if (apps.none { it.second == ai.packageName }) apps.add(Triple(label, ai.packageName, ai.name))
+            }
+            fun norm(s: String) = s.lowercase().replace(" ", "").replace("_", "").replace("-", "")
+            val q = norm(name)
+            val firstWord = norm(name.split(" ").firstOrNull() ?: name)
+            val alias = ALIASES[q] ?: ALIASES[firstWord] ?: ALIASES.entries.firstOrNull {
+                q.contains(it.key) || (it.key.length >= 2 && it.key.contains(firstWord))
+            }?.value ?: ""
+            val names = ArrayList<String>()
+            names.add(q)
+            if (alias.isNotEmpty()) names.add(norm(alias))
+            if (firstWord.isNotEmpty() && firstWord != q) names.add(firstWord)
+            for (n in names) {
+                if (n.isEmpty()) continue
+                val hit = apps.firstOrNull { norm(it.first) == n }
+                    ?: apps.firstOrNull { norm(it.second).substringAfterLast('.') == n }
+                    ?: apps.firstOrNull { norm(it.first).startsWith(n) }
+                    ?: apps.firstOrNull { norm(it.first).contains(n) }
+                    ?: apps.firstOrNull { it.second.lowercase().contains("." + n) }
+                if (hit != null) return hit
+            }
+            return null
+        }
     }
+
+    /**
+     * 접근성 서비스 컨텍스트에서 앱을 바로 실행한다.
+     * Android 10+ 백그라운드 액티비티 시작 제한을 피하는 데 이 컨텍스트가 유리하다.
+     * @return Triple(ok, packageName, label)
+     */
+    fun launchApp(raw: String): Triple<Boolean, String, String> {
+        return try {
+            val hit = findAppTarget(packageManager, raw) ?: return Triple(false, "", "")
+            val intent = packageManager.getLaunchIntentForPackage(hit.second)
+                ?: Intent().setClassName(hit.second, hit.third)
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED)
+            startActivity(intent)
+            Triple(true, hit.second, hit.first)
+        } catch (t: Throwable) {
+            Triple(false, "", "")
+        }
+    }
+
+    private val main = Handler(Looper.getMainLooper())
+    @Volatile private var gestureInFlight = 0
 
     override fun onServiceConnected() {
         super.onServiceConnected()
@@ -47,6 +128,23 @@ class MonoAccessibilityService : AccessibilityService() {
         return super.onUnbind(intent)
     }
 
+    /** 실제 화면 픽셀 크기(상태바 포함). dispatchGesture 좌표계와 같다. */
+    fun screenBounds(): Pair<Int, Int> {
+        return try {
+            val wm = getSystemService(WindowManager::class.java)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                val b = wm.maximumWindowMetrics.bounds
+                b.width() to b.height()
+            } else {
+                val m = resources.displayMetrics
+                m.widthPixels to m.heightPixels
+            }
+        } catch (t: Throwable) {
+            val m = resources.displayMetrics
+            m.widthPixels to m.heightPixels
+        }
+    }
+
     /** 현재 화면의 노드 트리를 JSON 배열로 반환한다. */
     fun screenNodes(maxNodes: Int = 500): JSONArray {
         val out = JSONArray()
@@ -57,8 +155,12 @@ class MonoAccessibilityService : AccessibilityService() {
 
     private fun collect(node: AccessibilityNodeInfo, out: JSONArray, maxNodes: Int) {
         if (out.length() >= maxNodes) return
-        val text = node.text?.toString()?.trim().orEmpty()
-        val desc = node.contentDescription?.toString()?.trim().orEmpty()
+        val isPw = try { node.isPassword } catch (t: Throwable) { false }
+        val rawText = node.text?.toString()?.trim().orEmpty()
+        val rawDesc = node.contentDescription?.toString()?.trim().orEmpty()
+        // 비밀번호 입력칸은 실제 값을 절대 읽지 않고 마스킹한다 (모델·로그으로도 나가지 않게)
+        val text = if (isPw) (if (rawText.isNotEmpty()) "[비밀번호]" else "") else rawText
+        val desc = if (isPw) "" else rawDesc
         if (text.isNotEmpty() || desc.isNotEmpty() || node.isClickable) {
             val bounds = Rect()
             node.getBoundsInScreen(bounds)
@@ -70,6 +172,9 @@ class MonoAccessibilityService : AccessibilityService() {
                     .put("packageName", node.packageName?.toString() ?: "")
                     .put("clickable", node.isClickable)
                     .put("enabled", node.isEnabled)
+                    .put("editable", node.isEditable)
+                    .put("password", isPw)
+                    .put("visible", node.isVisibleToUser)
                     .put("x", bounds.centerX())
                     .put("y", bounds.centerY())
                     .put("left", bounds.left)
@@ -99,27 +204,91 @@ class MonoAccessibilityService : AccessibilityService() {
         return lines.joinToString("\n")
     }
 
-    /** 좌표를 탭한다. */
+    /**
+     * 좌표를 탭한다.
+     * - NaN/화면 밖 좌표는 화면 안으로 보정한다(모델이 잘못된 좌표를 줘도 헛클릭하지 않게).
+     * - 지속 시간 70ms: 일부 기기/앱은 1~10ms 짜리 탭을 무시한다. 50~80ms 권장.
+     * - 직전 제스처가 진행 중이면 새 제스처가 취소될 수 있어 잠깐 기다렸다 보낸다.
+     * - 콜백은 정확히 한 번만 부른다(시스템이 콜백을 안 주는 경우 1.8초 뒤 false).
+     */
     fun clickAt(x: Float, y: Float, callback: (Boolean) -> Unit) {
-        val path = Path().apply { moveTo(x, y) }
-        val gesture = GestureDescription.Builder()
-            .addStroke(GestureDescription.StrokeDescription(path, 0, 60))
-            .build()
-        val dispatched = dispatchGesture(
-            gesture,
-            object : GestureResultCallback() {
-                override fun onCompleted(gestureDescription: GestureDescription?) = callback(true)
-                override fun onCancelled(gestureDescription: GestureDescription?) = callback(false)
-            },
-            null
-        )
-        if (!dispatched) callback(false)
+        if (x.isNaN() || y.isNaN() || x.isInfinite() || y.isInfinite()) {
+            callback(false)
+            return
+        }
+        val (w, h) = screenBounds()
+        if (w <= 0 || h <= 0) {
+            callback(false)
+            return
+        }
+        val tx = x.coerceIn(1f, (w - 1).toFloat())
+        val ty = y.coerceIn(1f, (h - 1).toFloat())
+        val once = AtomicBoolean(false)
+        val finish: (Boolean) -> Unit = { ok ->
+            if (once.compareAndSet(false, true)) callback(ok)
+        }
+        val delay = if (gestureInFlight > 0) 120L else 0L
+        main.postDelayed({
+            if (!once.get()) {
+                val path = Path().apply {
+                    moveTo(tx, ty)
+                    // 아주 미세한 이동을 넣어 일부 런처/앱에서도 '탭'으로 인식되게 (터치 슬롭 훨씬 아래)
+                    lineTo(tx + 0.6f, ty + 0.6f)
+                }
+                val gesture = GestureDescription.Builder()
+                    .addStroke(GestureDescription.StrokeDescription(path, 0, 70))
+                    .build()
+                gestureInFlight += 1
+                val dispatched = try {
+                    dispatchGesture(
+                        gesture,
+                        object : GestureResultCallback() {
+                            override fun onCompleted(g: GestureDescription?) {
+                                gestureInFlight = (gestureInFlight - 1).coerceAtLeast(0)
+                                finish(true)
+                            }
+                            override fun onCancelled(g: GestureDescription?) {
+                                gestureInFlight = (gestureInFlight - 1).coerceAtLeast(0)
+                                finish(false)
+                            }
+                        },
+                        main
+                    )
+                } catch (t: Throwable) {
+                    gestureInFlight = (gestureInFlight - 1).coerceAtLeast(0)
+                    false
+                }
+                if (!dispatched) finish(false)
+                main.postDelayed({ finish(false) }, 1800)
+            }
+        }, delay)
+    }
+
+    private fun isOnScreen(n: AccessibilityNodeInfo, w: Int, h: Int): Boolean {
+        val b = Rect()
+        try { n.getBoundsInScreen(b) } catch (t: Throwable) { return false }
+        if (b.width() <= 0 || b.height() <= 0) return false
+        if (b.right <= 0 || b.bottom <= 0 || b.left >= w || b.top >= h) return false
+        return true
+    }
+
+    private fun clickableSelfOrAncestor(n: AccessibilityNodeInfo?): AccessibilityNodeInfo? {
+        var cur = n
+        var guard = 0
+        while (cur != null && guard < 30) {
+            if (cur.isClickable && cur.isEnabled) return cur
+            cur = try { cur.parent } catch (t: Throwable) { null }
+            guard += 1
+        }
+        return null
     }
 
     /**
      * 텍스트(또는 설명)가 일치/포함되는 요소를 찾아 클릭한다.
-     * 먼저 ACTION_CLICK 가능한 조상을 시도하고, 안 되면 중심 좌표를 탭한다.
-     * 찾은 요소의 중심 좌표를 반환한다. 못 찾으면 null.
+     * 1) 보이는 후보 중 정확 일치·클릭 가능·위쪽 우선으로 고르고
+     * 2) 노드 중심을 실제 터치(제스처)로 탭한다 (WebView·Compose·삼성 앱에서 가장 확실)
+     * 3) 제스처가 실패/취소되면 클릭 가능한 조상의 ACTION_CLICK 으로 폴백.
+     * @return (성공여부, x, y)
      */
     fun clickText(query: String, callback: (Boolean, Int, Int) -> Unit) {
         val root = rootInActiveWindow
@@ -127,59 +296,84 @@ class MonoAccessibilityService : AccessibilityService() {
             callback(false, -1, -1)
             return
         }
-        val target = findNode(root, query)
-        if (target == null) {
+        val targets = findNodes(root, query)
+        if (targets.isEmpty()) {
             callback(false, -1, -1)
             return
         }
-        val bounds = Rect()
-        target.getBoundsInScreen(bounds)
-        var clickable: AccessibilityNodeInfo? = target
-        while (clickable != null && !clickable.isClickable) {
-            clickable = clickable.parent
-        }
-        if (clickable != null && clickable.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
-            callback(true, bounds.centerX(), bounds.centerY())
+        val (w, h) = screenBounds()
+        fun labelOf(n: AccessibilityNodeInfo): String =
+            (n.text?.toString()?.trim().orEmpty().ifEmpty { n.contentDescription?.toString()?.trim().orEmpty() })
+        val onScreen = targets.filter { isOnScreen(it, w, h) }
+        val pool = if (onScreen.isNotEmpty()) onScreen else targets
+        val chosen = pool.sortedWith(
+            compareByDescending<AccessibilityNodeInfo> { labelOf(it) == query }
+                .thenByDescending { it.isClickable || clickableSelfOrAncestor(it) != null }
+                .thenByDescending { try { it.isVisibleToUser } catch (t: Throwable) { true } }
+                .thenBy { val b = Rect(); it.getBoundsInScreen(b); b.top }
+        ).first()
+        val b = Rect()
+        chosen.getBoundsInScreen(b)
+        val cx = b.centerX()
+        val cy = b.centerY()
+        if (b.width() <= 0 || b.height() <= 0 || cx <= 0 || cy <= 0) {
+            // 좌표를 못 얻는 노드는 ACTION_CLICK 만 시도
+            val c = clickableSelfOrAncestor(chosen)
+            val res = try { c?.performAction(AccessibilityNodeInfo.ACTION_CLICK) ?: false } catch (t: Throwable) { false }
+            callback(res, cx, cy)
             return
         }
-        clickAt(bounds.centerX().toFloat(), bounds.centerY().toFloat()) { ok ->
-            callback(ok, bounds.centerX(), bounds.centerY())
+        clickAt(cx.toFloat(), cy.toFloat()) { ok ->
+            if (ok) {
+                callback(true, cx, cy)
+            } else {
+                val c = clickableSelfOrAncestor(chosen)
+                val res = try { c?.performAction(AccessibilityNodeInfo.ACTION_CLICK) ?: false } catch (t: Throwable) { false }
+                callback(res, cx, cy)
+            }
         }
     }
 
-    private fun findNode(root: AccessibilityNodeInfo, query: String): AccessibilityNodeInfo? {
-        // 1) 시스템 텍스트 검색 (부분 일치)
-        val byText = root.findAccessibilityNodeInfosByText(query)
-        if (!byText.isNullOrEmpty()) {
-            // 정확히 일치하는 것을 우선
-            return byText.firstOrNull { it.text?.toString()?.trim() == query } ?: byText[0]
-        }
-        // 2) contentDescription까지 포함해 직접 순회
-        return findByTraversal(root, query)
+    private fun findNodes(root: AccessibilityNodeInfo, query: String): List<AccessibilityNodeInfo> {
+        val out = ArrayList<AccessibilityNodeInfo>()
+        try {
+            val byText = root.findAccessibilityNodeInfosByText(query)
+            if (byText != null) {
+                for (n in byText) if (n != null && !out.contains(n)) out.add(n)
+            }
+        } catch (_: Throwable) {}
+        collectByTraversal(root, query, out, 0)
+        return out
     }
 
-    private fun findByTraversal(node: AccessibilityNodeInfo, query: String): AccessibilityNodeInfo? {
+    private fun collectByTraversal(node: AccessibilityNodeInfo, query: String, out: MutableList<AccessibilityNodeInfo>, depth: Int) {
+        if (depth > 60 || out.size > 200) return
         val text = node.text?.toString().orEmpty()
         val desc = node.contentDescription?.toString().orEmpty()
-        if (text.contains(query, ignoreCase = true) || desc.contains(query, ignoreCase = true)) {
-            return node
+        if ((text.isNotEmpty() && text.contains(query, ignoreCase = true)) ||
+            (desc.isNotEmpty() && desc.contains(query, ignoreCase = true))) {
+            if (!out.contains(node)) out.add(node)
         }
         for (i in 0 until node.childCount) {
-            val child = node.getChild(i) ?: continue
-            val found = findByTraversal(child, query)
-            if (found != null) return found
+            val c = node.getChild(i) ?: continue
+            collectByTraversal(c, query, out, depth + 1)
         }
-        return null
     }
 
-    /** direction: "up" | "down" | "left" | "right" (콘텐츠를 미는 방향이 아니라 손가락 스와이프 방향) */
+    /**
+     * direction: "up" | "down" | "left" | "right"
+     * 손가락 스와이프 방향 기준:
+     *  - "down" (콘텐츠를 위로 올리기 / 아래쪽 내용 보기 / 앱 서랍 열기): 손가락을 화면 아래→위로 쓸어 올림
+     *  - "up"   (콘텐츠를 아래로 내리기 / 위쪽 내용 보기): 손가락을 위→아래로 내림
+     */
     fun scroll(direction: String, callback: (Boolean) -> Unit) {
-        val metrics = resources.displayMetrics
-        val w = metrics.widthPixels.toFloat()
-        val h = metrics.heightPixels.toFloat()
+        val (wi, hi) = screenBounds()
+        val w = wi.toFloat()
+        val h = hi.toFloat()
+        if (w <= 0f || h <= 0f) { callback(false); return }
         val (x1, y1, x2, y2) = when (direction.lowercase()) {
-            "down" -> floatArrayOf(w / 2, h * 0.75f, w / 2, h * 0.25f) // 아래로 스크롤 = 위로 스와이프
-            "up" -> floatArrayOf(w / 2, h * 0.25f, w / 2, h * 0.75f)
+            "down" -> floatArrayOf(w / 2, h * 0.74f, w / 2, h * 0.26f) // 아래로 스크롤 = 손가락은 아래→위
+            "up" -> floatArrayOf(w / 2, h * 0.26f, w / 2, h * 0.74f)
             "left" -> floatArrayOf(w * 0.8f, h / 2, w * 0.2f, h / 2)
             "right" -> floatArrayOf(w * 0.2f, h / 2, w * 0.8f, h / 2)
             else -> {
@@ -187,6 +381,8 @@ class MonoAccessibilityService : AccessibilityService() {
                 return
             }
         }
+        val once = AtomicBoolean(false)
+        val finish: (Boolean) -> Unit = { ok -> if (once.compareAndSet(false, true)) callback(ok) }
         val path = Path().apply {
             moveTo(x1, y1)
             lineTo(x2, y2)
@@ -194,33 +390,94 @@ class MonoAccessibilityService : AccessibilityService() {
         val gesture = GestureDescription.Builder()
             .addStroke(GestureDescription.StrokeDescription(path, 0, 300))
             .build()
-        val dispatched = dispatchGesture(
-            gesture,
-            object : GestureResultCallback() {
-                override fun onCompleted(gestureDescription: GestureDescription?) = callback(true)
-                override fun onCancelled(gestureDescription: GestureDescription?) = callback(false)
-            },
-            null
-        )
-        if (!dispatched) callback(false)
+        val dispatched = try {
+            dispatchGesture(
+                gesture,
+                object : GestureResultCallback() {
+                    override fun onCompleted(gestureDescription: GestureDescription?) {
+                        gestureInFlight = (gestureInFlight - 1).coerceAtLeast(0)
+                        finish(true)
+                    }
+                    override fun onCancelled(gestureDescription: GestureDescription?) {
+                        gestureInFlight = (gestureInFlight - 1).coerceAtLeast(0)
+                        finish(false)
+                    }
+                },
+                main
+            )
+        } catch (t: Throwable) { false }
+        if (dispatched) {
+            gestureInFlight += 1
+            main.postDelayed({ finish(false) }, 4000)
+        } else {
+            finish(false)
+        }
     }
 
     fun goBack(): Boolean = performGlobalAction(GLOBAL_ACTION_BACK)
 
     fun goHome(): Boolean = performGlobalAction(GLOBAL_ACTION_HOME)
 
-    /** 포커스된 입력칸(없으면 화면의 첫 editable)에 텍스트를 넣는다. */
-    fun inputText(text: String): Boolean {
+    /**
+     * 포커스된 입력칸(없으면 화면의 첫 editable)에 텍스트를 넣는다.
+     * 1) ACTION_FOCUS + ACTION_CLICK 으로 입력칸 활성화 → ACTION_SET_TEXT
+     * 2) 실패하면 클립보드에 복사(ClipboardManager.setPrimaryClip) 후 ACTION_PASTE 폴백
+     * 3) submit=true 면 IME 엔터(검색)까지 보낸다.
+     */
+    fun inputText(text: String, submit: Boolean = false): Boolean {
         val root = rootInActiveWindow ?: return false
-        val focused = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
+        val focused = try { root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT) } catch (t: Throwable) { null }
         val target = focused?.takeIf { it.isEditable } ?: findEditable(root) ?: return false
-        target.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
-        val args = android.os.Bundle().apply {
-            putCharSequence(
-                AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text
-            )
+        try { target.performAction(AccessibilityNodeInfo.ACTION_FOCUS) } catch (_: Throwable) {}
+        try { target.performAction(AccessibilityNodeInfo.ACTION_CLICK) } catch (_: Throwable) {}
+        val args = Bundle().apply {
+            putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text)
         }
-        return target.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
+        var ok = try { target.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args) } catch (t: Throwable) { false }
+        // 오래된 노드 참조로 실패했으면 최신 트리에서 다시 찾아 재시도
+        if (!ok) {
+            val fresh = rootInActiveWindow
+            val ft = try { fresh?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT) } catch (t: Throwable) { null }
+            val t2 = ft?.takeIf { it.isEditable } ?: fresh?.let { findEditable(it) }
+            if (t2 != null) {
+                try { t2.performAction(AccessibilityNodeInfo.ACTION_FOCUS) } catch (_: Throwable) {}
+                ok = try { t2.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args) } catch (t: Throwable) { false }
+            }
+        }
+        // ACTION_SET_TEXT 를 막는 앱 → 클립보드 복사 + ACTION_PASTE 폴백
+        if (!ok) {
+            try {
+                val cm = getSystemService(ClipboardManager::class.java)
+                if (cm != null) {
+                    cm.setPrimaryClip(ClipData.newPlainText("mono", text))
+                    val fresh = rootInActiveWindow
+                    val f2 = try { fresh?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT) } catch (t: Throwable) { null }
+                    val t3 = f2?.takeIf { it.isEditable } ?: fresh?.let { findEditable(it) } ?: target
+                    try { t3.performAction(AccessibilityNodeInfo.ACTION_FOCUS) } catch (_: Throwable) {}
+                    try { t3.performAction(AccessibilityNodeInfo.ACTION_CLICK) } catch (_: Throwable) {}
+                    ok = try { t3.performAction(AccessibilityNodeInfo.ACTION_PASTE) } catch (t: Throwable) { false }
+                }
+            } catch (_: Throwable) {}
+        }
+        if (ok && submit) imeEnter(target)
+        return ok
+    }
+
+    /** IME 검색/엔터 동작 (API 30+ ACTION_IME_ENTER, 그 전에는 에디터 액션 대체 불가 → false) */
+    fun imeEnter(node: AccessibilityNodeInfo): Boolean {
+        return try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                node.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id)
+            } else false
+        } catch (t: Throwable) { false }
+    }
+
+    /** 포커스된 입력칸에 엔터(검색)를 보낸다. */
+    fun submitText(): Boolean {
+        val root = rootInActiveWindow ?: return false
+        val focused = try { root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT) } catch (t: Throwable) { null }
+        val target = focused?.takeIf { it.isEditable } ?: findEditable(root) ?: return false
+        return imeEnter(target)
     }
 
     private fun findEditable(node: AccessibilityNodeInfo): AccessibilityNodeInfo? {

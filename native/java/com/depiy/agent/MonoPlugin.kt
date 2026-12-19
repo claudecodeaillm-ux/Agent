@@ -120,12 +120,22 @@ class MonoPlugin : Plugin() {
         call.resolve(ret)
     }
 
+    private fun fnum(call: PluginCall, key: String): Float? =
+        call.getFloat(key) ?: call.getString(key)?.trim()?.toFloatOrNull()
+
     @PluginMethod
     fun clickAt(call: PluginCall) {
         val svc = service() ?: return call.reject("접근성 서비스가 켜져 있지 않아요.")
-        val x = call.getFloat("x") ?: return call.reject("x가 필요해요.")
-        val y = call.getFloat("y") ?: return call.reject("y가 필요해요.")
-        svc.clickAt(x, y) { ok -> call.resolve(JSObject().put("ok", ok)) }
+        val x = fnum(call, "x") ?: return call.reject("x가 필요해요.")
+        val y = fnum(call, "y") ?: return call.reject("y가 필요해요.")
+        svc.clickAt(x, y) { ok ->
+            val (sw, sh) = svc.screenBounds()
+            call.resolve(
+                JSObject().put("ok", ok)
+                    .put("x", x).put("y", y)
+                    .put("screenW", sw).put("screenH", sh)
+            )
+        }
     }
 
     @PluginMethod
@@ -255,8 +265,128 @@ class MonoPlugin : Plugin() {
     @PluginMethod
     fun inputText(call: PluginCall) {
         val svc = service() ?: return call.reject("접근성 서비스가 켜져 있지 않아요.")
-        val text = call.getString("text") ?: return call.reject("text가 필요해요")
-        call.resolve(JSObject().put("ok", svc.inputText(text)))
+        val text = call.getString("text") ?: ""
+        val submit = (call.getBoolean("submit") ?: false) || (call.getBoolean("enter") ?: false)
+        val ok = svc.inputText(text, submit)
+        call.resolve(JSObject().put("ok", ok))
+    }
+
+    @PluginMethod
+    fun pressEnter(call: PluginCall) {
+        val svc = service() ?: return call.reject("접근성 서비스가 켜져 있지 않아요.")
+        call.resolve(JSObject().put("ok", svc.submitText()))
+    }
+
+    /**
+     * 설치된 앱을 이름(한글·영문·별칭·부분일치)으로 찾아 바로 실행한다.
+     * 접근성 서비스가 켜져 있으면 접근성 서비스 컨텍스트에서 startActivity 한다
+     * (Android 10+ 백그라운드 액티비티 시작 제한을 피하기에 더 안정적).
+     * 꺼져 있으면 플러그인(앱) 컨텍스트로 폴백한다.
+     * (Android 11+ 에서는 매니페스트 <queries> 에 MAIN/LAUNCHER 인텐트가 있어야 전체 목록을 본다.)
+     */
+    @PluginMethod
+    fun launchApp(call: PluginCall) {
+        val raw = (call.getString("name") ?: call.getString("app") ?: call.getString("text") ?: call.getString("query") ?: "").trim()
+        if (raw.isEmpty()) return call.reject("앱 이름이 필요해요")
+        try {
+            val svc = service()
+            if (svc != null) {
+                val (ok, pkg, label) = svc.launchApp(raw)
+                if (ok) call.resolve(JSObject().put("ok", true).put("packageName", pkg).put("label", label).put("via", "accessibility"))
+                else call.resolve(JSObject().put("ok", false).put("reason", "not_found"))
+                return
+            }
+            val pm = context.packageManager
+            val hit = MonoAccessibilityService.findAppTarget(pm, raw)
+            if (hit == null) {
+                call.resolve(JSObject().put("ok", false).put("reason", "not_found"))
+                return
+            }
+            val intent = pm.getLaunchIntentForPackage(hit.second)
+                ?: Intent().setClassName(hit.second, hit.third)
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED)
+            context.startActivity(intent)
+            call.resolve(JSObject().put("ok", true).put("packageName", hit.second).put("label", hit.first).put("via", "app"))
+        } catch (t: Throwable) {
+            call.reject("앱을 실행하지 못했어요: " + (t.message ?: t.javaClass.simpleName))
+        }
+    }
+
+    @PluginMethod
+    fun openApp(call: PluginCall) = launchApp(call)
+
+    // ---- 비밀값 안전 저장소 (Android Keystore AES-GCM + SharedPreferences) ----
+
+    private fun securePrefs(): android.content.SharedPreferences =
+        context.getSharedPreferences("mono_secure", Context.MODE_PRIVATE)
+
+    private fun secureAlias(key: String): String {
+        val d = java.security.MessageDigest.getInstance("SHA-256").digest(key.toByteArray(Charsets.UTF_8))
+        return "k_" + d.joinToString("") { "%02x".format(it) }.take(32)
+    }
+
+    private fun secureMasterKey(): javax.crypto.SecretKey {
+        val ks = java.security.KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+        (ks.getKey("mono_secure_master", null) as? javax.crypto.SecretKey)?.let { return it }
+        val gen = javax.crypto.KeyGenerator.getInstance("AES", "AndroidKeyStore")
+        gen.init(
+            android.security.keystore.KeyGenParameterSpec.Builder(
+                "mono_secure_master",
+                android.security.keystore.KeyProperties.PURPOSE_ENCRYPT or android.security.keystore.KeyProperties.PURPOSE_DECRYPT
+            )
+                .setBlockModes(android.security.keystore.KeyProperties.BLOCK_MODE_GCM)
+                .setEncryptionPaddings(android.security.keystore.KeyProperties.ENCRYPTION_PADDING_NONE)
+                .setKeySize(256)
+                .setRandomizedEncryptionRequired(true)
+                .build()
+        )
+        return gen.generateKey()
+    }
+
+    @PluginMethod
+    fun secureSet(call: PluginCall) {
+        val key = call.getString("key") ?: return call.reject("key가 필요해요")
+        val value = call.getString("value") ?: return call.reject("value가 필요해요")
+        try {
+            val cipher = javax.crypto.Cipher.getInstance("AES/GCM/NoPadding")
+            cipher.init(javax.crypto.Cipher.ENCRYPT_MODE, secureMasterKey())
+            val iv = cipher.iv
+            val ct = cipher.doFinal(value.toByteArray(Charsets.UTF_8))
+            val blob = android.util.Base64.encodeToString(iv + ct, android.util.Base64.NO_WRAP)
+            securePrefs().edit().putString(secureAlias(key), blob).apply()
+            call.resolve(JSObject().put("ok", true))
+        } catch (t: Throwable) {
+            call.reject("보안 저장에 실패했어요: " + (t.message ?: t.javaClass.simpleName))
+        }
+    }
+
+    @PluginMethod
+    fun secureGet(call: PluginCall) {
+        val key = call.getString("key") ?: return call.reject("key가 필요해요")
+        val blob = securePrefs().getString(secureAlias(key), null)
+        if (blob == null) {
+            call.resolve(JSObject().put("ok", true).put("value", org.json.JSONObject.NULL))
+            return
+        }
+        try {
+            val raw = android.util.Base64.decode(blob, android.util.Base64.NO_WRAP)
+            if (raw.size < 13) return call.reject("저장된 값이 손상됐어요")
+            val iv = raw.copyOfRange(0, 12)
+            val ct = raw.copyOfRange(12, raw.size)
+            val cipher = javax.crypto.Cipher.getInstance("AES/GCM/NoPadding")
+            cipher.init(javax.crypto.Cipher.DECRYPT_MODE, secureMasterKey(), javax.crypto.spec.GCMParameterSpec(128, iv))
+            val plain = String(cipher.doFinal(ct), Charsets.UTF_8)
+            call.resolve(JSObject().put("ok", true).put("value", plain))
+        } catch (t: Throwable) {
+            call.reject("보안 저장값을 읽지 못했어요: " + (t.message ?: t.javaClass.simpleName))
+        }
+    }
+
+    @PluginMethod
+    fun secureRemove(call: PluginCall) {
+        val key = call.getString("key") ?: return call.reject("key가 필요해요")
+        securePrefs().edit().remove(secureAlias(key)).apply()
+        call.resolve(JSObject().put("ok", true))
     }
 
     @PluginMethod
@@ -265,11 +395,11 @@ class MonoPlugin : Plugin() {
         call.resolve(JSObject().put("ok", svc.goHome()))
     }
 
-    /** 오버레이 부엉이를 (x,y)로 이동시켜 클릭 지점 표시. */
+    /** 오버레이 핀 커서를 (x,y)로 이동시켜 클릭 지점 표시. */
     @PluginMethod
     fun moveOwl(call: PluginCall) {
-        val x = call.getFloat("x") ?: return call.reject("x가 필요해요.")
-        val y = call.getFloat("y") ?: return call.reject("y가 필요해요.")
+        val x = fnum(call, "x") ?: return call.reject("x가 필요해요.")
+        val y = fnum(call, "y") ?: return call.reject("y가 필요해요.")
         val label = call.getString("label")
         if (!MonoCursorOverlay.canDraw(context)) {
             call.resolve(JSObject().put("ok", false).put("overlay", false))
