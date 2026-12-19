@@ -48,6 +48,16 @@ SERVICE_XML = """
         </service>
 """
 
+# Android 11+ (targetSdk 30+)에서 SpeechRecognizer를 쓰려면 이 쿼리가 없으면
+# isRecognitionAvailable()이 false를 돌려주고 음성 인식(hey mono 명령 청취, 마이크 버튼)이 막힌다.
+QUERIES_XML = """    <queries>
+        <intent>
+            <action android:name="android.speech.RecognitionService" />
+        </intent>
+    </queries>
+
+"""
+
 
 def patch_manifest() -> None:
     text = MANIFEST.read_text(encoding="utf-8")
@@ -80,6 +90,11 @@ def patch_manifest() -> None:
         text = text.replace("</application>", SERVICE_XML + "    </application>", 1)
         changed = True
         print("+ accessibility service")
+
+    if "android.speech.RecognitionService" not in text:
+        text = text.replace("<application", QUERIES_XML + "    <application", 1)
+        changed = True
+        print("+ queries (android.speech.RecognitionService)")
 
     if changed:
         MANIFEST.write_text(text, encoding="utf-8")
