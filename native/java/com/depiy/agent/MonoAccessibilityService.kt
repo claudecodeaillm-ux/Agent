@@ -206,4 +206,30 @@ class MonoAccessibilityService : AccessibilityService() {
     }
 
     fun goBack(): Boolean = performGlobalAction(GLOBAL_ACTION_BACK)
+
+    fun goHome(): Boolean = performGlobalAction(GLOBAL_ACTION_HOME)
+
+    /** 포커스된 입력칸(없으면 화면의 첫 editable)에 텍스트를 넣는다. */
+    fun inputText(text: String): Boolean {
+        val root = rootInActiveWindow ?: return false
+        val focused = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
+        val target = focused?.takeIf { it.isEditable } ?: findEditable(root) ?: return false
+        target.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
+        val args = android.os.Bundle().apply {
+            putCharSequence(
+                AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text
+            )
+        }
+        return target.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
+    }
+
+    private fun findEditable(node: AccessibilityNodeInfo): AccessibilityNodeInfo? {
+        if (node.isEditable && node.isEnabled) return node
+        for (i in 0 until node.childCount) {
+            val child = node.getChild(i) ?: continue
+            val found = findEditable(child)
+            if (found != null) return found
+        }
+        return null
+    }
 }

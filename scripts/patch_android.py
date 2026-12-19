@@ -29,6 +29,8 @@ PERMISSIONS = [
     "android.permission.MODIFY_AUDIO_SETTINGS",
     "android.permission.FOREGROUND_SERVICE",
     "android.permission.FOREGROUND_SERVICE_MICROPHONE",
+    # 화면 조작 세션 MediaProjection 캡처
+    "android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION",
 ]
 
 SERVICE_XML = """
@@ -103,12 +105,27 @@ WAKE_SERVICE_XML = """
 """
 
 
+CAPTURE_SERVICE_XML = """
+        <service
+            android:name="com.depiy.agent.MonoScreenCaptureService"
+            android:exported="false"
+            android:foregroundServiceType="mediaProjection" />
+"""
+
+
 def patch_wake_service() -> None:
     text = MANIFEST.read_text(encoding="utf-8")
+    changed = False
     if "MonoWakeService" not in text:
         text = text.replace("</application>", WAKE_SERVICE_XML + "    </application>", 1)
-        MANIFEST.write_text(text, encoding="utf-8")
+        changed = True
         print("+ MonoWakeService 선언")
+    if "MonoScreenCaptureService" not in text:
+        text = text.replace("</application>", CAPTURE_SERVICE_XML + "    </application>", 1)
+        changed = True
+        print("+ MonoScreenCaptureService 선언")
+    if changed:
+        MANIFEST.write_text(text, encoding="utf-8")
 
 
 def download_wake_models() -> None:
