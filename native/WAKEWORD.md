@@ -70,3 +70,51 @@
   학습 데이터도 프레임 단위 추론으로 추출해야 한다 (gen_data.py 참고).
   → 실기기에서 점수가 낮게 나오면 `wakeStatus()`의 lastScore 로그(설정 화면에도 표시)와
      `wake-train/verify_pipeline.py` 로 실제 녹음 PCM 을 점검해 임계값을 조정한다.
+
+## 오프라인 음성 인식(Sherpa-ONNX) · 오픈소스 음악 인식 · 접근성 자동 캡처 (2026-12-20 추가)
+
+### 1) 노래·영상이 멈추지 않는 무제한 오프라인 음성 인식
+- **엔진**: `k2-fsa/sherpa-onnx` 2.0.4 Android AAR(정적 링크 ONNX Runtime 판, arm64-v8a) +
+  Whisper-tiny int8 다국어 모델(한국어+영어, encoder 12.9MB + decoder 89.9MB + tokens 0.8MB).
+  빌드 시 `scripts/patch_android.py` 가 GitHub Releases 에서 받아 `~/.cache/mono-sherpa` 에 캐시(CI: actions/cache)하고
+  AAR 은 `android/app/libs/`, 모델은 `android/app/src/main/assets/sherpa/whisper-tiny/` 에 넣는다.
+- **오디오 포커스 없음**: `OfflineSpeechCapture` 가 `AudioRecord` 로 마이크를 직접 읽는다.
+  `requestAudioFocus` 를 절대 부르지 않아 유튜브·음악 재생이 계속된다. (기본 SpeechRecognizer 는 포커스를 가져가 멈춤)
+  음성 명령 모드에서는 `AcousticEchoCanceler` 를 지원 기기에서 켠다.
+- **발화 구간 검출**: `VoiceVad`(순수 Kotlin, JVM 테스트 가능)가 20ms 프레임 RMS 로 문턱(배경 소음 추정×3.2, 최소 160)을 정하고
+  말이 끝나면(700ms 침묵) 또는 12초에 도달하면 모아 둔 샘플을 Whisper 로 인식한다. 발화 중에는 ~0.8초 간격으로 부분결과도 보낸다.
+- **연결**: `MonoWakePlugin.startContinuousListening`(연속 듣기), `listenOnce`(마이크 버튼), `MonoOverlay`(웨이크 명령)가
+  모두 오프라인 Sherpa 를 기본으로 쓰고, 기존 `micYielded` 양보/복귀 구조를 그대로 탄다.
+  설정 → 에이전트의 **음성 인식 엔진: 오프라인 / 시스템** 토글로 기존 SpeechRecognizer 로 되돌릴 수 있다
+  (`setSpeechEngine({engine:"sherpa"|"system"})`, `speechStatus()`). 모델이 없으면 자동으로 시스템으로 폴백.
+- **검증**: JVM 단위 테스트(`SherpaWhisperTest`)로 같은 int8 모델을 불러
+  `지금 나오는 노래 알려줘`, `이 노래 뭐야`, `what song is playing right now?`, `play some music on youtube` 4개 WAV 를 정확히 인식 확인.
+  (안드로이드의 `SherpaWhisper.kt` 는 AAR Kotlin API 로 컴파일·패키징되며 단위 테스트는 JVM jar 의 Java builder API 로 같은 모델을 돌린다)
+
+### 2) 오픈소스 방식 무료 음악 제목 인식 (SongRec/ShazamIO 지문)
+- `ShazamSignature.kt`: 16kHz mono PCM → 2048창·128홉 스펙트로그램(FFT 2048) → 주파수/시간 피크 확산 →
+  국소 최대 피크 → 4개 대역(250~520, 520~1450, 1450~3500, 3500~5500Hz) → Shazam v1 signature 바이너리
+  (magic `0xCAFE2580`/`0x94119C00`, CRC-32, size, TLV 밴드, 0xFF 절대 pass 마커, `data:audio/vnd.shazam.sig;base64,...`).
+  SongRec 공식 Python 구현과 같은 PCM 에서 **바이트까지 동일**(sha256 일치)함을 단위 테스트로 고정.
+- `ShazamClient.kt`: `https://amp.shazam.com/discovery/v5/ko/KR/android/-/tag/{uuid1}/{uuid2}` 로 POST(SongRec/ShazamIO 와 같은 헤더·본문)
+  → `matches`/`track.title`/`subtitle`(가수)/`images.coverart`/`sections`(앨범·발매)/`genres`/`url` 파싱. 미인식·HTTP 오류·네트워크 오류는 한국어 안내 문구.
+  비공식 엔드포인트라 실패 시 "노래를 찾지 못했어요…" 등으로 안내한다.
+- `MonoMusicRecognizer.kt`: `AudioRecord(MIC)` 로 12초 녹음(오디오 포커스 없음·AEC 끔 → 재생 중 음악을 그대로 받음), `micYielded` 로 웨이크워드 마이크 양보.
+  결과는 Capacitor `MonoWake.recognizeMusic()` → 웹 `window.MonoMusic` / 채팅 도구 `recognize_music` / 음성 명령
+  ("이 노래 뭐야", "지금 나오는 노래 알려줘" — 모델 호출 없이 즉시 인식) / 설정 카드의 **🎵 이 노래 뭐야** 버튼에서 쓴다.
+- **실측**: 실제 곡 미리듣기 12초 PCM(NewJeans 'Super Shy')으로 Kotlin 지문기를 돌려 실 Shazam 서버에서
+  `Super Shy — 뉴진스 (앨범: NewJeans 'Super Shy' - Single, 발매: 2023, 장르: K-Pop)` 로 인식됨을 확인(로컬 E2E 테스트, CI 에서는 네트워크 의존이라 건너뜀).
+- 참고: 모델·AAR·테스트용 WAV/PCM 픽스처는 빌드 캐시/저장소 `native/test` 에 있고 모델은 저장소에 커밋하지 않는다.
+
+### 3) 접근성 자동 화면 캡처 (MediaProjection "화면 공유" 팝업 제거)
+- `accessibility_service_config.xml` 에 `android:canTakeScreenshot="true"` 추가.
+- `MonoAccessibilityService.captureScreenshot()`: Android 11+ `takeScreenshot(Display.DEFAULT_DISPLAY, ...)` →
+  `HardwareBuffer` → `Bitmap.wrapHardwareBuffer` → 소프트웨어 비트맵 복사 → 540px 폭 리사이즈 → JPEG 65% → base64.
+  호출 간격 제한(`ERROR_TAKE_SCREENSHOT_INTERVAL_TIME_SHORT`)이면 1.1초 뒤 최대 2회 재시도.
+- `MonoPlugin.requestScreenCapture()`: 접근성 서비스가 연결돼 있고 API 30+ 이면 **MediaProjection 동의 팝업을 띄우지 않고**
+  즉시 `{ok:true, mode:"accessibility"}` 반환. `captureScreenshot()` 도 접근성 `takeScreenshot` 을 우선 사용하고
+  실패 시 MediaProjection 이 이미 떠 있을 때만 그쪽으로 폴백, 없으면 `{ok:false, reason:"screenshot_failed", error}`.
+  `sessionStatus()` 에 `screenshot`, `captureMode`, `mediaProjection` 추가.
+- 웹 화면 조작 패널: `sessionStatus.screenshot===true` 이면 "자동 캡처 ✓ (팝업 없음)" 로 표시하고
+  세션 시작 시 `requestScreenCapture` 를 호출하지 않는다. 접근성 서비스가 없거나 Android 10 이하일 때만 기존 MediaProjection 경로.
+- **사용법**: APK 설치 후 접근성 권한(모노드피 켜기)을 한 번만 켜 두면, 매번 "화면 공유" 팝업을 누를 필요가 없다.
