@@ -53,10 +53,17 @@ class MonoWakeService : Service() {
 
         /** 진단용 상태 (JS wakeStatus 로 확인) */
         @Volatile var lastScore = 0f
+        /** 최근 PEAK_WINDOW_MS(5초) 동안의 최고 점수 — 80ms마다 덮어 쓰이는 lastScore 대신 설정 화면에 표시 */
+        @Volatile var peakScore = 0f
+        @Volatile var peakScoreAt = 0L
         @Volatile var lastError = ""
         @Volatile var engineModel = ""
         @Volatile var audioSource = ""
         @Volatile var listening = false
+        /** 웨이크워드 민감도: low | normal | high (기본 normal) */
+        @Volatile var sensitivity = SENS_NORMAL
+        @Volatile var threshold = 0.22f
+        @Volatile var strongThreshold = 0.38f
 
         const val ACTION_WAKE_ON = "WAKE_ON"
         const val ACTION_HOLD = "HOLD"
@@ -68,12 +75,55 @@ class MonoWakeService : Service() {
         private const val NOTIF_ID = 2026
         private const val TAG = "MonoWakeService"
 
-        // 실제 목소리(한국어 억양 포함)에서 합성음 검증(≥0.9)보다 점수가 낮게 나오는 것을 고려해
-        // 공식 예시(0.5)보다 낮추되, 2프레임 연속이거나 강한 점수(0.6↑)일 때만 깨운다.
-        // (헷갈리는 구절·노이즈 측정값은 0.02 미만)
-        const val THRESHOLD = 0.35f
-        const val STRONG_THRESHOLD = 0.6f
+        const val PREFS_NAME = "mono_wake"
+        const val PREF_SENSITIVITY = "sensitivity"
+        const val SENS_LOW = "low"
+        const val SENS_NORMAL = "normal"
+        const val SENS_HIGH = "high"
+        const val PEAK_WINDOW_MS = 5000L
+
+        // 실제 사람 목소리·한국어 억양에서는 합성음 검증(≥0.9)보다 낮은 0.15~0.45 로 찍히는 경우가 있어
+        // 민감도별로 문턱을 나눈다: 2프레임(160ms) 연속 문턱 / 1프레임 즉시 문턱.
+        // 무음·백색/핑크 노이즈·헷갈리는 구절의 실측 점수는 0.01 미만이라 보통(0.22)에서도 오탐 여유가 크다.
+        const val THRESHOLD = 0.22f          // 기본(보통) 민감도의 2프레임 연속 문턱 (호환 유지)
+        const val STRONG_THRESHOLD = 0.38f   // 기본(보통) 민감도의 1프레임 즉시 문턱
         const val DEBOUNCE_MS = 2500L
+
+        /** 민감도별 (2프레임 연속 문턱, 1프레임 즉시 문턱) */
+        fun thresholdsFor(level: String): Pair<Float, Float> = when (level) {
+            SENS_LOW -> 0.30f to 0.55f
+            SENS_HIGH -> 0.15f to 0.30f
+            else -> 0.22f to 0.38f
+        }
+
+        /** 민감도 적용 (알 수 없는 값이면 normal) */
+        fun applySensitivity(level: String?) {
+            val lv = when ((level ?: "").lowercase()) {
+                SENS_LOW -> SENS_LOW
+                SENS_HIGH -> SENS_HIGH
+                else -> SENS_NORMAL
+            }
+            val (soft, strong) = thresholdsFor(lv)
+            sensitivity = lv
+            threshold = soft
+            strongThreshold = strong
+        }
+
+        /** 최근 5초 창 안의 최고 점수 (창을 벗어났으면 0) */
+        fun currentPeakScore(): Float {
+            val p = peakScore
+            if (p <= 0f) return 0f
+            return if (System.currentTimeMillis() - peakScoreAt <= PEAK_WINDOW_MS) p else 0f
+        }
+
+        /** SharedPreferences 에 저장된 민감도 불러오기 (서비스 시작 시) */
+        fun loadSensitivity(context: Context) {
+            try {
+                val lv = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                    .getString(PREF_SENSITIVITY, null)
+                if (lv != null) applySensitivity(lv)
+            } catch (_: Throwable) {}
+        }
         private const val PUMP_INTERVAL_MS = 110L
         private const val SAMPLE_RATE = 16000
         private const val FRAME_SAMPLES = 1280
@@ -107,6 +157,7 @@ class MonoWakeService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        loadSensitivity(this)
         val action = intent?.action
         var stopNow = false
         when (action) {
@@ -144,6 +195,8 @@ class MonoWakeService : Service() {
         stopFlag = false
         lastError = ""
         lastScore = 0f
+        peakScore = 0f
+        peakScoreAt = 0L
         thread = Thread({ listenLoop() }, "mono-wake-listen").apply { isDaemon = true; start() }
     }
 
@@ -310,7 +363,10 @@ class MonoWakeService : Service() {
     private fun listenLoop() {
         var engine: WakeWordEngine? = null
         var record: AudioRecord? = null
-        var preferMic = false
+        // 기본은 MIC 소스 (VOICE_RECOGNITION 은 기기에 따라 자동 이득이 꺼져 작은 소리가 더 작게 들어온다).
+        // MIC 를 열지 못하거나 디지털 무음이면 VOICE_RECOGNITION 으로 번갈아 시도한다.
+        var preferMic = true
+        var gain = 1f
         listening = false
         try {
             while (!stopFlag && wakeWanted && micBusy()) sleepQuiet(60)
@@ -366,14 +422,31 @@ class MonoWakeService : Service() {
                     continue
                 }
 
+                // 입력 피크 측정: 멀리서 말하거나 조용한 입력(피크 < 2000 등)은 안전 범위(최대 4배)에서
+                // 디지털 게인을 올려 준다. 거의 무음(피크 24 미만)은 노이즈만 키우므로 그대로 둔다.
+                var peak = 0
+                for (i in 0 until FRAME_SAMPLES) {
+                    val a = abs(pcm[i].toInt())
+                    if (a > peak) peak = a
+                }
+                val targetGain = when {
+                    peak < 24 -> 1f
+                    peak < 2000 -> 6000f / peak
+                    peak < 6000 -> 9000f / peak
+                    else -> 1f
+                }.coerceIn(1f, 4f)
+                gain += (targetGain - gain) * (if (targetGain > gain) 0.5f else 0.1f)
+                if (peak > 0 && peak * gain > 30000f) gain = 30000f / peak
+
                 // openWakeWord 규격: 16-bit PCM 범위(-32768..32767) 그대로 float 로 전달한다.
                 // (÷32768 로 -1..1 정규화하면 공식 분류기들은 점수가 0에 붙어 반응하지 않는다)
                 var sumAbs = 0L
                 val frame = FloatArray(FRAME_SAMPLES)
                 for (i in 0 until FRAME_SAMPLES) {
                     val s = pcm[i].toInt()
-                    frame[i] = s.toFloat()
                     sumAbs += abs(s)
+                    val f = s * gain
+                    frame[i] = if (f > 32767f) 32767f else if (f < -32768f) -32768f else f
                 }
                 val score = try {
                     engine.process(frame)
@@ -382,23 +455,26 @@ class MonoWakeService : Service() {
                     -1f
                 }
                 if (score >= 0f) {
-                    lastScore = score
-                    if (score >= THRESHOLD) softHits += 1 else softHits = 0
                     val now = System.currentTimeMillis()
-                    if ((score >= STRONG_THRESHOLD || softHits >= 2) && now - lastWakeAt > DEBOUNCE_MS) {
+                    lastScore = score
+                    // 최근 5초 최고 점수 유지 (창을 벗어나면 새 점수로 다시 시작)
+                    if (score >= peakScore || now - peakScoreAt > PEAK_WINDOW_MS) {
+                        peakScore = score
+                        peakScoreAt = now
+                    }
+                    if (score >= threshold) softHits += 1 else softHits = 0
+                    if ((score >= strongThreshold || softHits >= 2) && now - lastWakeAt > DEBOUNCE_MS) {
                         lastWakeAt = now
                         softHits = 0
                         onDetected(score)
                     }
                 }
-                // 디지털 무음 감시: VOICE_RECOGNITION 소스가 침묵만 돌려주는 기기에서는 MIC 로 전환
+                // 디지털 무음 감시: 지금 소스가 침묵만 돌려주면 다른 소스로 번갈아 시도한다
                 if (sumAbs / FRAME_SAMPLES < 2) quietSamples += FRAME_SAMPLES else quietSamples = 0
                 if (quietSamples > SAMPLE_RATE * 4L) {
                     quietSamples = 0
-                    if (!preferMic) {
-                        preferMic = true
-                        releaseRecorder(record); record = null
-                    }
+                    preferMic = audioSource != "MIC"
+                    releaseRecorder(record); record = null
                 }
             }
         } catch (t: Throwable) {

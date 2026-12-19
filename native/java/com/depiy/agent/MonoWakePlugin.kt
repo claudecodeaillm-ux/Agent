@@ -54,6 +54,12 @@ class MonoWakePlugin : Plugin() {
 
     override fun load() {
         super.load()
+        // 저장된 웨이크워드 민감도를 먼저 적용해 서비스 시작 전부터 문턱이 맞도록 한다
+        try {
+            val lv = context.getSharedPreferences(MonoWakeService.PREFS_NAME, Context.MODE_PRIVATE)
+                .getString(MonoWakeService.PREF_SENSITIVITY, null)
+            if (lv != null) MonoWakeService.applySensitivity(lv)
+        } catch (e: Exception) {}
         MonoWakeService.onWake = { score ->
             // 오버레이가 명령을 듣는 중이면 오버레이/대기시간 초과(onIdle) 쪽에서 이어서 이벤트를 보낸다
             if (!MonoOverlay.showing) {
@@ -165,6 +171,7 @@ class MonoWakePlugin : Plugin() {
                 requestOverlay: function(){ return p.requestOverlay(); },
                 showOverlay: function(){ return p.showOverlay(); },
                 wakeStatus: function(){ return p.wakeStatus ? p.wakeStatus() : Promise.resolve({}); },
+                setSensitivity: function(o){ return p.setSensitivity ? p.setSensitivity(o) : Promise.resolve({ ok: true }); },
                 bringToFront: function(){ return p.bringToFront ? p.bringToFront() : Promise.resolve({ ok: true }); }
               };
             })();
@@ -174,7 +181,7 @@ class MonoWakePlugin : Plugin() {
         }, 500)
     }
 
-    /** { running, model, lastScore, lastError, source, overlay, pumping, micYielded, wakeRequested, listening } */
+    /** { running, model, lastScore, peakScore, sensitivity, threshold, strongThreshold, lastError, source, ... } */
     @PluginMethod
     fun wakeStatus(call: PluginCall) {
         call.resolve(JSObject()
@@ -182,6 +189,10 @@ class MonoWakePlugin : Plugin() {
             .put("listening", MonoWakeService.listening)
             .put("model", MonoWakeService.engineModel)
             .put("lastScore", MonoWakeService.lastScore.toDouble())
+            .put("peakScore", MonoWakeService.currentPeakScore().toDouble())
+            .put("sensitivity", MonoWakeService.sensitivity)
+            .put("threshold", MonoWakeService.threshold.toDouble())
+            .put("strongThreshold", MonoWakeService.strongThreshold.toDouble())
             .put("lastError", MonoWakeService.lastError)
             .put("source", MonoWakeService.audioSource)
             .put("pumping", MonoWakeService.pumpHold)
@@ -190,6 +201,26 @@ class MonoWakePlugin : Plugin() {
             .put("wakeRequested", wakeRequested)
             .put("overlay", MonoOverlay.canDraw(context))
         )
+    }
+
+    /** 웨이크워드 민감도 설정: call.getString("level") = "low" | "normal" | "high" */
+    @PluginMethod
+    fun setSensitivity(call: PluginCall) {
+        val raw = call.getString("level") ?: call.getString("sensitivity") ?: MonoWakeService.SENS_NORMAL
+        val lv = when (raw.lowercase()) {
+            MonoWakeService.SENS_LOW -> MonoWakeService.SENS_LOW
+            MonoWakeService.SENS_HIGH -> MonoWakeService.SENS_HIGH
+            else -> MonoWakeService.SENS_NORMAL
+        }
+        try {
+            context.getSharedPreferences(MonoWakeService.PREFS_NAME, Context.MODE_PRIVATE)
+                .edit().putString(MonoWakeService.PREF_SENSITIVITY, lv).apply()
+        } catch (e: Exception) {}
+        MonoWakeService.applySensitivity(lv)
+        call.resolve(JSObject().put("ok", true)
+            .put("sensitivity", MonoWakeService.sensitivity)
+            .put("threshold", MonoWakeService.threshold.toDouble())
+            .put("strongThreshold", MonoWakeService.strongThreshold.toDouble()))
     }
 
     @PluginMethod
