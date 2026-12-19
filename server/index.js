@@ -8,11 +8,17 @@
  *
  * 인증: Authorization: Bearer <MONO_TOKEN>
  * 환경변수:
- *   MONO_TOKEN     (필수) API 토큰
- *   PORT           (기본 8787)
- *   HOST           (기본 0.0.0.0)
- *   HEADLESS       (기본 1, 0이면 화면 표시)
- *   ALLOW_PRIVATE  (1이면 localhost/사설 IP 접속 허용, 기본 차단)
+ *   MONO_TOKEN       (필수) API 토큰
+ *   PORT             (기본 8787)
+ *   HOST             (기본 127.0.0.1 — 로컬만 수신. 외부에 열려면 HTTPS 역프록시 뒤에서만 쓰세요)
+ *   TRUST_PROXY      (1이면 X-Forwarded-* 헤더를 신뢰, 역프록시 뒤에서 사용)
+ *   HEADLESS         (기본 1, 0이면 화면 표시)
+ *   ALLOW_PRIVATE    (1이면 localhost/사설 IP 접속 허용, 기본 차단)
+ *   MONO_NO_SANDBOX  (1이면 Chromium --no-sandbox 로 실행. 꼭 필요한 컨테이너/root 환경에서만)
+ *
+ * 보안: 기본 바인딩이 127.0.0.1 이므로 같은 기기에서만 접속할 수 있습니다.
+ * 원격의 앱에서 쓰려면 Caddy/Nginx 같은 역프록시로 HTTPS(TLS)를 붙이고
+ * 방화벽에서 8787 포트를 외부에 직접 열지 마세요. (HOST=0.0.0.0 직접 노출 비추천)
  */
 
 const http = require('node:http');
@@ -22,11 +28,14 @@ const net = require('node:net');
 const { chromium } = require('playwright');
 
 const PORT = Number(process.env.PORT || 8787);
-const HOST = process.env.HOST || '0.0.0.0';
+const HOST = process.env.HOST || '127.0.0.1';
 const TOKEN = process.env.MONO_TOKEN || '';
 const HEADLESS = process.env.HEADLESS !== '0';
 const ALLOW_PRIVATE = process.env.ALLOW_PRIVATE === '1';
+const USE_NO_SANDBOX = process.env.MONO_NO_SANDBOX === '1';
+const TRUST_PROXY = process.env.TRUST_PROXY === '1';
 const MAX_BODY_BYTES = 1024 * 1024;
+const ALLOWED_PORTS = new Set(['', '80', '443', '8080', '8443']);
 
 if (!TOKEN) {
   console.error('[mono] MONO_TOKEN 환경변수가 필요합니다. 예: MONO_TOKEN=$(openssl rand -hex 32) node index.js');
@@ -52,7 +61,8 @@ async function ensurePage() {
     launching = (async () => {
       browser = await chromium.launch({
         headless: HEADLESS,
-        args: ['--no-sandbox', '--disable-dev-shm-usage'],
+        // --no-sandbox 는 컨테이너/root 처럼 샌드박스를 못 쓰는 환경에서만 MONO_NO_SANDBOX=1 로 켠다.
+        args: [...(USE_NO_SANDBOX ? ['--no-sandbox'] : []), '--disable-dev-shm-usage', '--disable-gpu'],
       });
       context = await browser.newContext({
         viewport: { width: 1280, height: 800 },
@@ -61,6 +71,33 @@ async function ensurePage() {
         userAgent:
           'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36 MonoDepiy/1.0',
       });
+      if (!ALLOW_PRIVATE) {
+        // 리디렉트·서브리소스로 사설망/메타데이터 주소에 닿는 것도 막는다 (호스트별 결과 캐시)
+        const hostCache = new Map();
+        const isBlockedHost = async (host) => {
+          if (host === 'localhost' || host.endsWith('.local') || host.endsWith('.internal')) return true;
+          if (net.isIP(host)) return isPrivateIp(host);
+          const c = hostCache.get(host);
+          if (c && Date.now() - c.at < 60000) return c.blocked;
+          let blocked = false;
+          try {
+            const recs = await dns.lookup(host, { all: true });
+            blocked = recs.some((r) => isPrivateIp(r.address));
+          } catch { blocked = false; }
+          hostCache.set(host, { blocked, at: Date.now() });
+          return blocked;
+        };
+        await context.route('**/*', async (route) => {
+          try {
+            const reqUrl = new URL(route.request().url());
+            if (reqUrl.protocol !== 'http:' && reqUrl.protocol !== 'https:') return route.continue();
+            if (await isBlockedHost(reqUrl.hostname.toLowerCase())) return route.abort('blockedbyclient');
+            return route.continue();
+          } catch {
+            return route.continue();
+          }
+        });
+      }
       page = await context.newPage();
       page.setDefaultTimeout(15000);
       page.setDefaultNavigationTimeout(45000);
@@ -109,6 +146,12 @@ async function validateUrl(raw) {
   }
   if (!['http:', 'https:'].includes(url.protocol)) {
     throw httpError(400, 'http/https 주소만 열 수 있어요.');
+  }
+  if (url.username || url.password) {
+    throw httpError(400, '주소에 아이디/비밀번호를 넣을 수 없어요.');
+  }
+  if (!ALLOWED_PORTS.has(url.port)) {
+    throw httpError(403, `이 포트로는 열 수 없어요: ${url.port}`);
   }
   if (!ALLOW_PRIVATE) {
     const host = url.hostname.toLowerCase();
@@ -385,6 +428,11 @@ const server = http.createServer(async (req, res) => {
 server.listen(PORT, HOST, () => {
   console.log(`[mono] 모노드피 서버 실행 중: http://${HOST}:${PORT}`);
   console.log('[mono] 상태 확인: GET /health');
+  if (HOST === '0.0.0.0' || HOST === '::') {
+    console.warn('[mono] 경고: 0.0.0.0 바인딩은 외부에 직접 노출됩니다. HTTPS 역프록시(Caddy/Nginx) 뒤에 두고 방화벽으로 막으세요.');
+  } else {
+    console.log('[mono] 이 기기(127.0.0.1)에서만 수신합니다. 원격에서 쓰려면 HTTPS 역프록시(Caddy/Nginx) + 방화벽 뒤에 두세요. TRUST_PROXY=1 로 프록시 헤더를 신뢰할 수 있습니다.');
+  }
 });
 
 async function shutdown() {
