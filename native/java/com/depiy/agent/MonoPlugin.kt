@@ -42,12 +42,31 @@ class MonoPlugin : Plugin() {
     private fun accessibilityEnabled(): Boolean {
         if (service() != null) return true
         val expected = ComponentName(context, MonoAccessibilityService::class.java)
-            .flattenToString()
+        // 1) AccessibilityManager가 알려주는 켜진 서비스 목록 (가장 확실)
+        try {
+            val am = context.getSystemService(Context.ACCESSIBILITY_SERVICE)
+                as android.view.accessibility.AccessibilityManager
+            val infos = am.getEnabledAccessibilityServiceList(
+                android.accessibilityservice.AccessibilityServiceInfo.FEEDBACK_ALL_MASK
+            )
+            if (infos.any {
+                    it.resolveInfo.serviceInfo.packageName == expected.packageName &&
+                        it.resolveInfo.serviceInfo.name == expected.className
+                }) return true
+        } catch (_: Exception) {
+            // 아래 문자열 파싱으로 폴백
+        }
+        // 2) Settings.Secure 문자열 파싱.
+        //    기기/제조사에 따라 "pkg/pkg.Class" 전체형과 "pkg/.Class" 축약형이
+        //    섞여 저장되므로, ComponentName으로 풀어서 패키지+클래스로 비교한다.
         val enabled = Settings.Secure.getString(
             context.contentResolver,
             Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES
         ) ?: return false
-        return enabled.split(':').any { it.equals(expected, ignoreCase = true) }
+        return enabled.split(':').any { entry ->
+            val cn = ComponentName.unflattenFromString(entry.trim()) ?: return@any false
+            cn.packageName == expected.packageName && cn.className == expected.className
+        }
     }
 
     @PluginMethod
