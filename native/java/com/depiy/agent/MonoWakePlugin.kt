@@ -55,26 +55,67 @@ class MonoWakePlugin : Plugin() {
     override fun load() {
         super.load()
         MonoWakeService.onWake = { score ->
-            // 오버레이가 명령을 듣는 중이면 빈 wake 이벤트는 보내지 않음 (명령 확정 시 전달)
+            // 오버레이가 명령을 듣는 중이면 오버레이/대기시간 초과(onIdle) 쪽에서 이어서 이벤트를 보낸다
             if (!MonoOverlay.showing) {
-            val data = JSObject().put("command", "").put("score", score.toDouble()).put("model", "openwakeword")
-            notifyListeners("wake", data)
-            main.post {
-                try { bridge.webView.evaluateJavascript(
-                    "window.dispatchEvent(new CustomEvent('mono:wake',{detail:{command:''}}));", null) } catch (e: Exception) {}
+                emitWake("", score.toDouble(), "openwakeword")
             }
+        }
+        MonoWakeService.onError = { msg ->
+            emitWakeError(msg)
+        }
+        // 화면 조작 세션 백그라운드 펌프: WebView 가 백그라운드여도 JS 루프를 깨운다
+        MonoWakeService.pumpTick = {
+            main.post {
+                try { bridge.webView.evaluateJavascript("window.__monoPump&&window.__monoPump()", null) } catch (e: Exception) {}
             }
         }
         MonoOverlay.onCommand = { command ->
-            val data = JSObject().put("command", command).put("score", 1.0).put("model", "overlay")
-            notifyListeners("wake", data)
-            val esc = command.replace("\\", "\\\\").replace("'", "\\'")
-            main.post {
-                try { bridge.webView.evaluateJavascript(
-                    "window.dispatchEvent(new CustomEvent('mono:wake',{detail:{command:'$esc'}}));", null) } catch (e: Exception) {}
-            }
+            bringMainToFront()
+            emitWake(command, 1.0, "overlay")
+        }
+        // 오버레이가 명령을 듣지 못하고 닫혔을 때: hey mono 는 감지됐으니 앱을 앞으로 가져와
+        // 바로 연속 음성 청취(음성 패널)로 이어지게 한다.
+        MonoOverlay.onIdle = {
+            bringMainToFront()
+            emitWake("", 1.0, "openwakeword")
         }
         injectWrapper()
+    }
+
+    private fun emitWake(command: String, score: Double, model: String) {
+        val data = JSObject().put("command", command).put("score", score).put("model", model)
+        notifyListeners("wake", data)
+        val esc = command.replace("\\", "\\\\").replace("'", "\\'")
+        main.post {
+            try {
+                bridge.webView.evaluateJavascript(
+                    "window.dispatchEvent(new CustomEvent('mono:wake',{detail:{command:'$esc', source:'$model'}}));", null
+                )
+            } catch (e: Exception) {}
+        }
+    }
+
+    private fun emitWakeError(message: String) {
+        val data = JSObject().put("message", message)
+        notifyListeners("wakeError", data)
+        main.post {
+            try {
+                val esc = message.replace("\\", "\\\\").replace("'", "\\'")
+                bridge.webView.evaluateJavascript(
+                    "window.dispatchEvent(new CustomEvent('mono:wake-error',{detail:{message:'$esc'}}));", null
+                )
+            } catch (e: Exception) {}
+        }
+    }
+
+    /** 다른 앱 위에 있을 때 메인 액티비티를 앞으로 가져온다 (오버레이 권한이 있으면 백그라운드에서도 허용) */
+    private fun bringMainToFront() {
+        try {
+            val i = Intent(context, MainActivity::class.java).addFlags(
+                Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_REORDER_TO_FRONT
+            )
+            context.startActivity(i)
+        } catch (e: Exception) {}
     }
 
     /** 오버레이 권한 상태: { granted } */
@@ -122,13 +163,39 @@ class MonoWakePlugin : Plugin() {
                 isContinuousListening: function(){ return p.continuousStatus().then(function(r){ return !!(r && r.active); }); },
                 overlayStatus: function(){ return p.overlayStatus(); },
                 requestOverlay: function(){ return p.requestOverlay(); },
-                showOverlay: function(){ return p.showOverlay(); }
+                showOverlay: function(){ return p.showOverlay(); },
+                wakeStatus: function(){ return p.wakeStatus ? p.wakeStatus() : Promise.resolve({}); },
+                bringToFront: function(){ return p.bringToFront ? p.bringToFront() : Promise.resolve({ ok: true }); }
               };
             })();
         """.trimIndent()
         main.postDelayed({
             try { bridge.webView.evaluateJavascript(js, null) } catch (e: Exception) {}
         }, 500)
+    }
+
+    /** { running, model, lastScore, lastError, source, overlay, pumping, micYielded, wakeRequested, listening } */
+    @PluginMethod
+    fun wakeStatus(call: PluginCall) {
+        call.resolve(JSObject()
+            .put("running", MonoWakeService.running)
+            .put("listening", MonoWakeService.listening)
+            .put("model", MonoWakeService.engineModel)
+            .put("lastScore", MonoWakeService.lastScore.toDouble())
+            .put("lastError", MonoWakeService.lastError)
+            .put("source", MonoWakeService.audioSource)
+            .put("pumping", MonoWakeService.pumpHold)
+            .put("micYielded", MonoWakeService.micYielded)
+            .put("wakeWanted", MonoWakeService.wakeWanted)
+            .put("wakeRequested", wakeRequested)
+            .put("overlay", MonoOverlay.canDraw(context))
+        )
+    }
+
+    @PluginMethod
+    fun bringToFront(call: PluginCall) {
+        bringMainToFront()
+        call.resolve(JSObject().put("ok", true))
     }
 
     private fun clickSound() {
@@ -167,7 +234,8 @@ class MonoWakePlugin : Plugin() {
     private fun ensureRecognizer(): SpeechRecognizer? {
         if (recognizer == null) {
             if (!SpeechRecognizer.isRecognitionAvailable(context)) return null
-            recognizer = SpeechRecognizer.createSpeechRecognizer(context).apply {
+            // Activity 가 백그라운드로 내려가도 인식기가 유지되도록 애플리케이션 컨텍스트를 쓴다
+            recognizer = SpeechRecognizer.createSpeechRecognizer(context.applicationContext).apply {
                 setRecognitionListener(listener)
             }
         }
@@ -277,19 +345,34 @@ class MonoWakePlugin : Plugin() {
 
     private fun startListening(call: PluginCall) {
         wakeRequested = true
+        MonoWakeService.wakeWanted = true
         injectWrapper()
+        // Android 14+ 마이크 FGS 는 앱이 포그라운드(while-in-use)일 때만 시작할 수 있다.
+        // 오버레이 권한 설정 화면을 먼저 열면 앱이 곧바로 백그라운드로 가서 레이스가 나므로
+        // 반드시 서비스를 먼저 시작하고, 권한 설정 화면은 잠시 뒤에 연다.
+        val started = try {
+            val intent = Intent(context, MonoWakeService::class.java).setAction(MonoWakeService.ACTION_WAKE_ON)
+            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
+                context.startForegroundService(intent)
+            } else {
+                context.startService(intent)
+            }
+            true
+        } catch (t: Throwable) {
+            MonoWakeService.lastError = "웨이크워드 서비스를 시작하지 못했어요: ${t.message}"
+            emitWakeError(MonoWakeService.lastError)
+            false
+        }
+        if (!started) {
+            wakeRequested = false
+            MonoWakeService.wakeWanted = false
+            call.reject(MonoWakeService.lastError.ifEmpty { "웨이크워드 서비스를 시작하지 못했어요" })
+            return
+        }
         if (!MonoOverlay.canDraw(context)) {
-            // 다른 앱 위 오버레이를 쓰려면 권한 필요 -> 설정 화면 안내
-            MonoOverlay.requestPermission(context)
+            main.postDelayed({ try { MonoOverlay.requestPermission(context) } catch (e: Exception) {} }, 350)
         }
-        // 상시 청취는 ForegroundService + openWakeWord(ONNX)가 담당
-        val intent = android.content.Intent(context, MonoWakeService::class.java)
-        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
-            context.startForegroundService(intent)
-        } else {
-            context.startService(intent)
-        }
-        call.resolve(JSObject().put("ok", true))
+        call.resolve(JSObject().put("ok", true).put("overlay", MonoOverlay.canDraw(context)))
     }
 
     @PluginMethod
@@ -297,8 +380,9 @@ class MonoWakePlugin : Plugin() {
         main.post {
             listening = false
             wakeRequested = false
+            MonoWakeService.wakeWanted = false
             try { recognizer?.cancel() } catch (e: Exception) {}
-            // 연속 청취 중에는 포그라운드 서비스(마이크 타입)를 유지한다
+            // 연속 청취·화면 조작 펌프 중에는 포그라운드 서비스(마이크 타입)를 유지한다
             if (!continuousActive) sendStopToWakeService()
             call.resolve(JSObject().put("ok", true))
         }
@@ -375,7 +459,8 @@ class MonoWakePlugin : Plugin() {
         continuousRec?.let { return it }
         if (!continuousAvailable()) return null
         return try {
-            SpeechRecognizer.createSpeechRecognizer(context).also {
+            // 다른 앱 화면을 조작하는 동안(액티비티가 백그라운드)에도 유지되도록 applicationContext 사용
+            SpeechRecognizer.createSpeechRecognizer(context.applicationContext).also {
                 it.setRecognitionListener(continuousListener)
                 continuousRec = it
             }
@@ -434,9 +519,9 @@ class MonoWakePlugin : Plugin() {
 
     private fun startWakeServiceForHold() {
         try {
-            val it = Intent(context, MonoWakeService::class.java)
+            val it = Intent(context, MonoWakeService::class.java).setAction(MonoWakeService.ACTION_HOLD)
             if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
-                context.startForegroundService(it)
+                try { context.startForegroundService(it) } catch (e: Exception) { context.startService(it) }
             } else {
                 context.startService(it)
             }
@@ -444,10 +529,10 @@ class MonoWakePlugin : Plugin() {
     }
 
     private fun sendStopToWakeService() {
+        // 액션 STOP: 펌프나 연속 청취가 서비스를 쓰고 있으면 서비스가 스스로 유지되고,
+        // 없으면 종료한다. (백그라운드에서 startService 가 막히면 stopService 로 내린다)
         try {
-            context.startService(
-                Intent(context, MonoWakeService::class.java).setAction("STOP")
-            )
+            MonoWakeService.sendAction(context, MonoWakeService.ACTION_STOP)
         } catch (e: Exception) {}
     }
 
@@ -507,7 +592,11 @@ class MonoWakePlugin : Plugin() {
                     emitContinuousState("error", "음성 인식기를 만들지 못했어요", true)
                     scheduleContinuousRestart(600, gen)
                 } else {
-                    r.startListening(continuousIntent())
+                    // 웨이크워드 AudioRecord 가 마이크를 놓을 시간을 조금 준 뒤 시작한다
+                    main.postDelayed({
+                        if (!continuousActive || gen != continuousGen) return@postDelayed
+                        try { r.startListening(continuousIntent()) } catch (e: Exception) { scheduleContinuousRestart(500, gen) }
+                    }, 220)
                 }
             } catch (e: Exception) {
                 scheduleContinuousRestart(500, gen)
@@ -543,7 +632,7 @@ class MonoWakePlugin : Plugin() {
         // 웨이크워드 마이크 양보 해제. 웨이크워드 청취를 켜 둔 상태면 서비스가 다시 듣고,
         // 아니면 포그라운드 서비스를 내려 알림도 사라지게 한다.
         MonoWakeService.micYielded = false
-        if (wakeRequested) startWakeServiceForHold() else stopWakeServiceQuietly()
+        if (wakeRequested || MonoWakeService.pumpHold) startWakeServiceForHold() else stopWakeServiceQuietly()
         if (was) emitContinuousState("stopped", null, false)
     }
 

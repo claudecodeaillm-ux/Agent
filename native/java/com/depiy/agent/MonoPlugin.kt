@@ -291,7 +291,53 @@ class MonoPlugin : Plugin() {
         call.resolve(JSObject()
             .put("accessibility", accessibilityEnabled())
             .put("capture", MonoScreenCaptureService.instance != null)
-            .put("overlay", MonoCursorOverlay.canDraw(context)))
+            .put("overlay", MonoCursorOverlay.canDraw(context))
+            .put("statusOverlay", MonoStatusOverlay.canDraw(context))
+            .put("pump", MonoWakeService.pumpHold))
+    }
+
+    // ---- 백그라운드 연속 실행 지원 ----
+
+    /** 화면 조작 에이전트 루프(JS)를 백그라운드에서도 깨워주는 네이티브 펌프 시작/중지 */
+    @PluginMethod
+    fun startAgentPump(call: PluginCall) {
+        try {
+            MonoWakeService.startPump(context.applicationContext)
+            call.resolve(JSObject().put("ok", true))
+        } catch (e: Exception) {
+            call.reject("백그라운드 펌프를 시작하지 못했어요: ${e.message}")
+        }
+    }
+
+    @PluginMethod
+    fun stopAgentPump(call: PluginCall) {
+        try {
+            MonoWakeService.stopPump(context.applicationContext)
+            call.resolve(JSObject().put("ok", true))
+        } catch (e: Exception) {
+            call.resolve(JSObject().put("ok", false))
+        }
+    }
+
+    /** 다른 앱 위에 뜨는 작업 상태 알약 표시/갱신/숨기기 */
+    @PluginMethod
+    fun showStatus(call: PluginCall) {
+        val text = call.getString("text") ?: ""
+        MonoStatusOverlay.show(context, text)
+        call.resolve(JSObject().put("ok", true).put("overlay", MonoStatusOverlay.canDraw(context)))
+    }
+
+    @PluginMethod
+    fun updateStatus(call: PluginCall) {
+        val text = call.getString("text") ?: ""
+        MonoStatusOverlay.update(context, text)
+        call.resolve(JSObject().put("ok", true))
+    }
+
+    @PluginMethod
+    fun hideStatus(call: PluginCall) {
+        MonoStatusOverlay.hide()
+        call.resolve(JSObject().put("ok", true))
     }
 
     private fun showPickleOverlay(ctx: Context, targetX: Float, targetY: Float) {

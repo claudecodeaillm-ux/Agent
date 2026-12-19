@@ -9,27 +9,53 @@ import java.util.ArrayDeque
 
 /**
  * openWakeWord 파이프라인 (melspectrogram -> embedding -> 분류기).
- * 16kHz, 1280샘플(80ms) 프레임 단위. 분류 모델은 현재 hey_jarvis 사전학습
- * 모델이며, hey mono 커스텀 모델이 준비되면 assets/wake/hey_mono.onnx로 교체한다.
+ *
+ * 규격 (openWakeWord v0.5.1 공식 파이프라인과 동일):
+ *  - 입력: 16kHz mono, **16-bit PCM 범위(-32768..32767)의 float 샘플 1280개(80ms) 프레임**.
+ *    melspectrogram.onnx 는 openWakeWord 공식 문서/코드(_get_melspectrogram)대로
+ *    int16 스케일의 float 를 기대한다. (-1..1 로 나눠 넣으면 스펙트럼이 약 -90dB 이동한다.
+ *    공식 hey_jarvis 같은 사전학습 모델은 이 상태에서 점수가 0에 붙어 절대 반응하지 않는다.)
+ *  - mel: lookback 480 + 1280 = 1760 샘플 -> 8프레임 x 32bins, x/10 + 2 로 변환
+ *  - embedding: 최근 76 mel 프레임 [1,76,32,1] -> 96 dims (80ms마다 1개)
+ *  - 분류기: 최근 16 embedding [1,16,96] -> score 0..1 (hey_mono.onnx 우선, 없으면 hey_jarvis)
+ *
+ * 테스트를 위해 모델 바이트 로더를 주입할 수 있다(Android 에서는 assets/wake 에서 읽는다).
  */
-class WakeWordEngine(context: Context) {
+class WakeWordEngine(private val modelLoader: (String) -> ByteArray) {
+
     private val env: OrtEnvironment = OrtEnvironment.getEnvironment()
     private val melSession: OrtSession
     private val embSession: OrtSession
     private val clsSession: OrtSession
 
+    /** 실제로 사용 중인 분류 모델 이름: "hey_mono" | "hey_jarvis" */
+    val modelName: String
+
     private val melBuffer = ArrayDeque<FloatArray>()   // 각 32 bins
     private val embBuffer = ArrayDeque<FloatArray>()   // 각 96 dims
     private var prevTail = FloatArray(480)              // mel lookback
 
+    constructor(context: Context) : this({ name ->
+        context.applicationContext.assets.open("wake/$name").use { it.readBytes() }
+    })
+
     init {
         fun load(name: String): OrtSession {
-            val bytes = context.assets.open("wake/$name").readBytes()
-            return env.createSession(bytes, OrtSession.SessionOptions())
+            val bytes = modelLoader(name)
+            val opts = OrtSession.SessionOptions()
+            try { opts.setIntraOpNumThreads(1); opts.setInterOpNumThreads(1) } catch (_: Throwable) {}
+            return env.createSession(bytes, opts)
         }
         melSession = load("melspectrogram.onnx")
         embSession = load("embedding_model.onnx")
-        clsSession = try { load("hey_mono.onnx") } catch (e: Exception) { load("hey_jarvis_v0.1.onnx") }
+        var chosen = "hey_mono"
+        clsSession = try {
+            load("hey_mono.onnx")
+        } catch (e: Throwable) {
+            chosen = "hey_jarvis"
+            load("hey_jarvis_v0.1.onnx")
+        }
+        modelName = chosen
     }
 
     private fun run(session: OrtSession, data: FloatArray, shape: LongArray): FloatArray {
@@ -44,7 +70,10 @@ class WakeWordEngine(context: Context) {
         return arr
     }
 
-    /** 1280 샘플(16kHz mono float -1..1) 입력, 웨이크워드 점수 반환(없으면 -1) */
+    /**
+     * 1280 샘플(16kHz mono, 16-bit PCM 범위 float) 프레임 입력.
+     * 웨이크워드 점수 반환(0..1). 워밍업 중(버퍼가 덜 참)이면 -1.
+     */
     fun process(frame: FloatArray): Float {
         // mel: lookback 480 + 1280 = 1760 샘플 -> 8프레임 x 32bins
         val input = FloatArray(480 + frame.size)

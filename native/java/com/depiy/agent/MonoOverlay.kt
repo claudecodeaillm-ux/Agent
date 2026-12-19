@@ -39,8 +39,18 @@ object MonoOverlay {
 
     var onCommand: ((String) -> Unit)? = null
     var onDismissed: (() -> Unit)? = null
+    /** 명령을 듣지 못하고 오버레이가 닫힐 때 (hey mono 는 감지됐으니 JS 가 이어서 연속 청취로 넘어감) */
+    var onIdle: (() -> Unit)? = null
 
     private val main = Handler(Looper.getMainLooper())
+    private var commandDelivered = false
+    private var attempts = 0
+    private val timeoutRunnable = Runnable {
+        if (showing && !commandDelivered) {
+            try { onIdle?.invoke() } catch (e: Exception) {}
+            dismiss()
+        }
+    }
     private var wm: WindowManager? = null
     private var glowView: GlowView? = null
     private var islandView: LinearLayout? = null
@@ -83,6 +93,8 @@ object MonoOverlay {
         // 폴백을 탈 수 있도록 동기적으로 판단한다)
         if (!canDraw(context)) { showing = false; return }
         showing = true
+        commandDelivered = false
+        attempts = 0
         main.post { showOnMain(context.applicationContext) }
     }
 
@@ -213,9 +225,11 @@ object MonoOverlay {
         }
         animators.add(bob)
 
-        startCommandListening(context)
-        // 안전장치: 12초 안에 끝나지 않으면 닫기
-        main.postDelayed({ if (showing) dismiss() }, 12000)
+        // 웨이크워드 AudioRecord 가 마이크를 놓을 시간을 조금 준 뒤 명령 청취 시작
+        main.postDelayed({ if (showing && islandView != null) startCommandListening(context.applicationContext) }, 220)
+        // 안전장치: 9초 안에 명령을 듣지 못하면 닫고 onIdle 로 알린다
+        main.removeCallbacks(timeoutRunnable)
+        main.postDelayed(timeoutRunnable, 9000)
     }
 
     private fun startPulse(glow: GlowView) {
@@ -236,12 +250,18 @@ object MonoOverlay {
     private fun startCommandListening(context: Context) {
         if (!SpeechRecognizer.isRecognitionAvailable(context)) {
             setIslandText("음성 인식을 쓸 수 없어요")
-            main.postDelayed({ dismiss() }, 2000)
+            main.postDelayed({
+                if (showing && !commandDelivered) {
+                    try { onIdle?.invoke() } catch (e: Exception) {}
+                    dismiss()
+                }
+            }, 900)
             return
         }
+        attempts += 1
         try {
             recognizer?.destroy()
-            recognizer = SpeechRecognizer.createSpeechRecognizer(context).apply {
+            recognizer = SpeechRecognizer.createSpeechRecognizer(context.applicationContext).apply {
                 setRecognitionListener(object : RecognitionListener {
                     override fun onReadyForSpeech(params: Bundle?) {}
                     override fun onBeginningOfSpeech() {}
@@ -252,8 +272,26 @@ object MonoOverlay {
                     override fun onEndOfSpeech() { setIslandText("생각 중…") }
                     override fun onEvent(eventType: Int, params: Bundle?) {}
                     override fun onError(error: Int) {
+                        if (!showing || commandDelivered) return
+                        val retryable = attempts < 4 && (error == SpeechRecognizer.ERROR_NO_MATCH ||
+                            error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT ||
+                            error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY ||
+                            error == SpeechRecognizer.ERROR_AUDIO ||
+                            error == SpeechRecognizer.ERROR_CLIENT)
+                        if (retryable) {
+                            setIslandText("다시 들어볼게요")
+                            main.postDelayed({
+                                if (showing && !commandDelivered) startCommandListening(context.applicationContext)
+                            }, 320)
+                            return
+                        }
                         setIslandText("못 들었어요")
-                        main.postDelayed({ dismiss() }, 1400)
+                        main.postDelayed({
+                            if (showing && !commandDelivered) {
+                                try { onIdle?.invoke() } catch (e: Exception) {}
+                                dismiss()
+                            }
+                        }, 650)
                     }
                     override fun onPartialResults(partialResults: Bundle?) {
                         val texts = partialResults
@@ -261,16 +299,28 @@ object MonoOverlay {
                         texts?.firstOrNull()?.let { if (it.isNotBlank()) setIslandText(it) }
                     }
                     override fun onResults(results: Bundle?) {
+                        if (!showing || commandDelivered) return
                         val texts = results
                             ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
                         val cmd = texts?.firstOrNull()?.trim().orEmpty()
                         if (cmd.isNotEmpty()) {
+                            commandDelivered = true
+                            main.removeCallbacks(timeoutRunnable)
                             setIslandText(cmd)
-                            onCommand?.invoke(cmd)
-                            main.postDelayed({ dismiss() }, 2200)
+                            try { onCommand?.invoke(cmd) } catch (e: Exception) {}
+                            main.postDelayed({ dismiss() }, 1400)
+                        } else if (attempts < 4) {
+                            main.postDelayed({
+                                if (showing && !commandDelivered) startCommandListening(context.applicationContext)
+                            }, 280)
                         } else {
                             setIslandText("못 들었어요")
-                            main.postDelayed({ dismiss() }, 1400)
+                            main.postDelayed({
+                                if (showing && !commandDelivered) {
+                                    try { onIdle?.invoke() } catch (e: Exception) {}
+                                    dismiss()
+                                }
+                            }, 650)
                         }
                     }
                 })
@@ -280,17 +330,23 @@ object MonoOverlay {
                 putExtra(RecognizerIntent.EXTRA_LANGUAGE, "ko-KR")
                 putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
                 putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 3)
-                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 1400L)
-                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 900L)
+                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 1200L)
+                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 800L)
             }
             recognizer?.startListening(intent)
         } catch (e: Exception) {
             setIslandText("음성 인식 오류")
-            main.postDelayed({ dismiss() }, 1600)
+            main.postDelayed({
+                if (showing && !commandDelivered) {
+                    try { onIdle?.invoke() } catch (e2: Exception) {}
+                    dismiss()
+                }
+            }, 900)
         }
     }
 
     fun dismiss() {
+        main.removeCallbacks(timeoutRunnable)
         main.post {
             if (!showing) return@post
             showing = false
