@@ -79,6 +79,9 @@ object MonoOverlay {
 
     /** 오버레이 표시 + 명령 청취 시작. 권한 없으면 false. */
     fun show(context: Context) {
+        // 권한이 없으면 showing을 켜지 않고 바로 끝낸다. (호출한 쪽이 앱을 앞으로 가져오는
+        // 폴백을 탈 수 있도록 동기적으로 판단한다)
+        if (!canDraw(context)) { showing = false; return }
         showing = true
         main.post { showOnMain(context.applicationContext) }
     }

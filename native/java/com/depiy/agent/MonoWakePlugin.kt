@@ -310,7 +310,24 @@ class MonoWakePlugin : Plugin() {
             listening = false
             onceCall = call
             try { recognizer?.cancel() } catch (e: Exception) {}
-            main.postDelayed({ beginListening() }, 200)
+            main.postDelayed({
+                if (onceCall == null) return@postDelayed
+                val r = ensureRecognizer()
+                if (r == null) {
+                    // 인식 서비스를 찾을 수 없을 때 응답이 영영 안 오면 듣는 중 상태로 멈추므로 거절한다
+                    val c = onceCall
+                    onceCall = null
+                    c?.reject("이 기기에서는 음성 인식을 쓸 수 없어요")
+                    return@postDelayed
+                }
+                try {
+                    r.startListening(makeIntent())
+                } catch (e: Exception) {
+                    val c = onceCall
+                    onceCall = null
+                    c?.reject("음성 인식을 시작하지 못했어요: ${e.message}")
+                }
+            }, 200)
         }
     }
 
