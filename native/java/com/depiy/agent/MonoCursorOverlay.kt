@@ -88,16 +88,22 @@ object MonoCursorOverlay {
         }
         params = p
         curX = p.x.toFloat(); curY = p.y.toFloat()
-        manager.addView(frame, p)
+        try {
+            manager.addView(frame, p)
+        } catch (e: Exception) {
+            // 권한이 막 풀렸거나 배지/토큰 문제로 addView가 실패해도 앱이 죽지 않게
+            root = null; owl = null; label = null; params = null; wm = null
+            return false
+        }
         frame.alpha = 0f
         frame.animate().alpha(1f).setDuration(250).start()
         return true
     }
 
     /** (x,y) 화면 좌표로 부엉이 이동. label이 있으면 말풍선 표시. 도착 시 클릭 링. */
-    fun moveTo(context: Context, x: Float, y: Float, labelText: String?, onArrive: (() -> Unit)? = null) {
+    fun moveTo(context: Context, x: Float, y: Float, labelText: String?, onArrive: ((Boolean) -> Unit)? = null) {
         main.post {
-            if (!ensure(context)) { onArrive?.invoke(); return@post }
+            if (!ensure(context)) { onArrive?.invoke(false); return@post }
             val ctx = context.applicationContext
             val size = dp(ctx, 76)
             val targetX = x - size / 2f
@@ -128,7 +134,7 @@ object MonoCursorOverlay {
                 addListener(object : android.animation.AnimatorListenerAdapter() {
                     override fun onAnimationEnd(animation: android.animation.Animator) {
                         clickRing(context)
-                        onArrive?.invoke()
+                        onArrive?.invoke(true)
                     }
                 })
                 start()

@@ -89,30 +89,64 @@ class MonoWakeService : Service() {
                 AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT,
                 maxOf(minBuf, 1280 * 2 * 4)
             )
-            record.startRecording()
-            val pcm = ShortArray(1280)
-            while (!stopFlag) {
-                var read = 0
-                while (read < 1280 && !stopFlag) {
-                    val n = record.read(pcm, read, 1280 - read)
-                    if (n <= 0) break
-                    read += n
-                }
-                if (read < 1280) continue
-                val frame = FloatArray(1280) { pcm[it] / 32768f }
-                val score = try { engine.process(frame) } catch (e: Exception) { -1f }
-                val now = System.currentTimeMillis()
-                if (score >= THRESHOLD && now - lastWakeAt > 3000) {
-                    lastWakeAt = now
-                    onDetected(score)
+            var recording = false
+            try {
+                record.startRecording()
+                recording = record.recordingState == AudioRecord.RECORDSTATE_RECORDING
+            } catch (e: Exception) {
+                recording = false
+            }
+            if (recording) {
+                val pcm = ShortArray(1280)
+                while (!stopFlag) {
+                    // 웨이크 직후 오버레이가 명령을 듣는 동안에는 마이크를 양보했다가,
+                    // 오버레이가 닫히면 다시 웨이크워드 청취를 재개한다.
+                    if (MonoOverlay.showing) {
+                        if (recording) {
+                            try { record.stop() } catch (e: Exception) {}
+                            recording = false
+                        }
+                        while (MonoOverlay.showing && !stopFlag) {
+                            try { Thread.sleep(60) } catch (e: InterruptedException) { break }
+                        }
+                        if (stopFlag) break
+                        try {
+                            record.startRecording()
+                            recording = record.recordingState == AudioRecord.RECORDSTATE_RECORDING
+                        } catch (e: Exception) {
+                            recording = false
+                        }
+                        if (!recording) break
+                        continue
+                    }
+                    var read = 0
+                    while (read < 1280 && !stopFlag) {
+                        val n = record.read(pcm, read, 1280 - read)
+                        if (n <= 0) {
+                            // 마이크를 잠깐 쓸 수 없거나 권한이 없을 때 바쁜 루프가 되지 않게
+                            try { Thread.sleep(30) } catch (e: InterruptedException) {}
+                            break
+                        }
+                        read += n
+                    }
+                    if (read < 1280) continue
+                    val frame = FloatArray(1280) { pcm[it] / 32768f }
+                    val score = try { engine.process(frame) } catch (e: Exception) { -1f }
+                    val now = System.currentTimeMillis()
+                    if (score >= THRESHOLD && now - lastWakeAt > 3000) {
+                        lastWakeAt = now
+                        onDetected(score)
+                    }
                 }
             }
         } catch (e: Exception) {
-            // 모델/마이크 오류 시 서비스 종료 (플러그인이 상태로 알 수 있게 running 해제)
+            // 모델/마이크 오류 시 서비스가 유령 알림을 남기지 않도록 종료한다
         } finally {
-            try { record?.stop(); record?.release() } catch (e: Exception) {}
+            try { if (record?.recordingState == AudioRecord.RECORDSTATE_RECORDING) record?.stop() } catch (e: Exception) {}
+            try { record?.release() } catch (e: Exception) {}
             engine?.close()
             running = false
+            if (!stopFlag) stopSelf()
         }
     }
 

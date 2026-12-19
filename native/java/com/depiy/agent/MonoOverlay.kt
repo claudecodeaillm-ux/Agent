@@ -93,15 +93,19 @@ object MonoOverlay {
         // 1) 가장자리 글로우 (전체 화면, 터치 통과)
         val glow = GlowView(context)
         glowView = glow
-        manager.addView(glow, WindowManager.LayoutParams(
-            WindowManager.LayoutParams.MATCH_PARENT,
-            WindowManager.LayoutParams.MATCH_PARENT,
-            overlayType(),
-            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
-                WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
-                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
-            PixelFormat.TRANSLUCENT
-        ))
+        try {
+            manager.addView(glow, WindowManager.LayoutParams(
+                WindowManager.LayoutParams.MATCH_PARENT,
+                WindowManager.LayoutParams.MATCH_PARENT,
+                overlayType(),
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                    WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                    WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+                PixelFormat.TRANSLUCENT
+            ))
+        } catch (e: Exception) {
+            showing = false; glowView = null; wm = null; return
+        }
         glow.alpha = 0f
         glow.animate().alpha(1f).setDuration(450).start()
         startPulse(glow)
@@ -155,7 +159,12 @@ object MonoOverlay {
             gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
             y = dp(context, 12)
         }
-        manager.addView(island, islandParams)
+        try {
+            manager.addView(island, islandParams)
+        } catch (e: Exception) {
+            try { manager.removeView(glow) } catch (e2: Exception) {}
+            showing = false; glowView = null; islandView = null; islandText = null; waveView = null; wm = null; return
+        }
         // 위에서 떨어지며 등장
         island.translationY = -dp(context, 70).toFloat()
         island.alpha = 0f
@@ -176,7 +185,13 @@ object MonoOverlay {
                 WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE,
             PixelFormat.TRANSLUCENT
         ).apply { gravity = Gravity.CENTER }
-        manager.addView(owl, owlParams)
+        try {
+            manager.addView(owl, owlParams)
+        } catch (e: Exception) {
+            try { manager.removeView(island) } catch (e2: Exception) {}
+            try { manager.removeView(glow) } catch (e2: Exception) {}
+            showing = false; glowView = null; islandView = null; owlView = null; islandText = null; waveView = null; wm = null; return
+        }
         owl.alpha = 0f
         owl.scaleX = 0.6f; owl.scaleY = 0.6f
         owl.animate().alpha(1f).scaleX(1f).scaleY(1f)

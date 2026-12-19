@@ -1,5 +1,6 @@
 package com.depiy.agent
 
+import android.app.Activity
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
@@ -13,10 +14,12 @@ import android.view.Gravity
 import android.view.WindowManager
 import android.view.animation.DecelerateInterpolator
 import android.widget.TextView
+import androidx.activity.result.ActivityResult
 import com.getcapacitor.JSObject
 import com.getcapacitor.Plugin
 import com.getcapacitor.PluginCall
 import com.getcapacitor.PluginMethod
+import com.getcapacitor.annotation.ActivityCallback
 import com.getcapacitor.annotation.CapacitorPlugin
 import org.json.JSONArray
 
@@ -27,7 +30,7 @@ import org.json.JSONArray
  *   const Mono = window.Capacitor.Plugins.MonoPlugin;
  *   await Mono.isAccessibilityEnabled();        // { enabled: boolean }
  *   await Mono.openAccessibilitySettings();
- *   await Mono.getScreenText();                 // { text: string, nodes: [...] }
+ *   await Mono.getScreenText();                 // { text: string, nodes: [...], width, height }
  *   await Mono.clickAt({ x: 540, y: 1200 });    // { ok: boolean }
  *   await Mono.clickText({ text: "확인" });      // { ok, x, y }
  *   await Mono.scroll({ direction: "down" });   // { ok }
@@ -38,6 +41,24 @@ import org.json.JSONArray
 class MonoPlugin : Plugin() {
 
     private fun service(): MonoAccessibilityService? = MonoAccessibilityService.instance
+
+    /** 실제 화면 픽셀 크기 (click_at 좌표 기준). */
+    private fun screenSize(): Pair<Int, Int> {
+        return try {
+            val wm = context.getSystemService(Context.WINDOW_SERVICE) as WindowManager
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                val b = wm.maximumWindowMetrics.bounds
+                b.width() to b.height()
+            } else {
+                val dm = android.util.DisplayMetrics()
+                @Suppress("DEPRECATION")
+                wm.defaultDisplay.getRealMetrics(dm)
+                dm.widthPixels to dm.heightPixels
+            }
+        } catch (e: Exception) {
+            0 to 0
+        }
+    }
 
     private fun accessibilityEnabled(): Boolean {
         if (service() != null) return true
@@ -90,9 +111,12 @@ class MonoPlugin : Plugin() {
             return
         }
         val nodes: JSONArray = svc.screenNodes()
+        val (w, h) = screenSize()
         val ret = JSObject()
             .put("text", svc.screenText())
             .put("nodes", nodes)
+            .put("width", w)
+            .put("height", h)
         call.resolve(ret)
     }
 
@@ -107,7 +131,7 @@ class MonoPlugin : Plugin() {
     @PluginMethod
     fun clickText(call: PluginCall) {
         val svc = service() ?: return call.reject("접근성 서비스가 켜져 있지 않아요.")
-        val text = call.getString("text") ?: return call.reject("text가 필요해요.")
+        val text = call.getString("text") ?: return call.reject("text가 필요해요")
         svc.clickText(text) { ok, x, y ->
             call.resolve(JSObject().put("ok", ok).put("x", x).put("y", y))
         }
@@ -145,7 +169,7 @@ class MonoPlugin : Plugin() {
             return
         }
 
-        val act = activity ?: return call.reject("액티비티를 찾을 수 없어요.")
+        val act = activity ?: return call.reject("액티비티를 찾을 수 없어요")
         act.runOnUiThread {
             try {
                 showPickleOverlay(act, x, y)
@@ -158,8 +182,6 @@ class MonoPlugin : Plugin() {
 
     // ---- 화면 조작 세션 (Joyride식, 자체 구현) ----
 
-    private var pendingCaptureCall: PluginCall? = null
-
     /** MediaProjection 캡처 동의 창을 띄운다. 허용되면 캡처 서비스 시작. */
     @PluginMethod
     fun requestScreenCapture(call: PluginCall) {
@@ -167,30 +189,42 @@ class MonoPlugin : Plugin() {
             call.resolve(JSObject().put("ok", true).put("already", true))
             return
         }
-        val act = activity ?: return call.reject("액티비티를 찾을 수 없어요.")
-        pendingCaptureCall = call
-        call.setKeepAlive(true)
+        val act = activity ?: return call.reject("액티비티를 찾을 수 없어요")
         val mpm = act.getSystemService(android.media.projection.MediaProjectionManager::class.java)
-        @Suppress("DEPRECATION")
-        act.startActivityForResult(mpm.createScreenCaptureIntent(), REQUEST_CAPTURE)
+            ?: return call.reject("MediaProjectionManager를 찾을 수 없어요")
+        act.runOnUiThread {
+            try {
+                // Capacitor 7은 startActivityForResult(call, intent, callbackName) +
+                // @ActivityCallback 흐름으로만 결과를 플러그인에 돌려준다.
+                // 액티비티에 직접 startActivityForResult를 부르면 Bridge가 요청 코드를
+                // 모르기 때문에 결과가 플러그인에 전달되지 않는다.
+                startActivityForResult(call, mpm.createScreenCaptureIntent(), "screenCaptureResult")
+            } catch (e: Exception) {
+                call.reject("화면 캡처 요청 실패: ${e.message}")
+            }
+        }
     }
 
-    override fun handleOnActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
-        super.handleOnActivityResult(requestCode, resultCode, data)
-        if (requestCode != REQUEST_CAPTURE) return
-        val call = pendingCaptureCall ?: return
-        pendingCaptureCall = null
-        if (resultCode == android.app.Activity.RESULT_OK && data != null) {
-            val svc = Intent(context, MonoScreenCaptureService::class.java).apply {
-                putExtra(MonoScreenCaptureService.EXTRA_RESULT_CODE, resultCode)
-                putExtra(MonoScreenCaptureService.EXTRA_DATA, data)
+    /** 시스템 캡처 동의 창의 결과를 받는 콜백. */
+    @ActivityCallback
+    private fun screenCaptureResult(call: PluginCall?, result: ActivityResult) {
+        if (call == null) return
+        val data = result.data
+        if (result.resultCode == Activity.RESULT_OK && data != null) {
+            try {
+                val svc = Intent(context, MonoScreenCaptureService::class.java).apply {
+                    putExtra(MonoScreenCaptureService.EXTRA_RESULT_CODE, result.resultCode)
+                    putExtra(MonoScreenCaptureService.EXTRA_DATA, data)
+                }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    context.startForegroundService(svc)
+                } else {
+                    context.startService(svc)
+                }
+                call.resolve(JSObject().put("ok", true))
+            } catch (e: Exception) {
+                call.reject("화면 캡처 서비스 시작 실패: ${e.message}")
             }
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                context.startForegroundService(svc)
-            } else {
-                context.startService(svc)
-            }
-            call.resolve(JSObject().put("ok", true))
         } else {
             call.resolve(JSObject().put("ok", false).put("reason", "denied"))
         }
@@ -207,6 +241,7 @@ class MonoPlugin : Plugin() {
         }
         call.resolve(JSObject().put("ok", true).put("base64", b64)
             .put("width", svc.width).put("height", svc.height)
+            .put("imageWidth", svc.imageWidth).put("imageHeight", svc.imageHeight)
             .put("mime", "image/jpeg"))
     }
 
@@ -220,7 +255,7 @@ class MonoPlugin : Plugin() {
     @PluginMethod
     fun inputText(call: PluginCall) {
         val svc = service() ?: return call.reject("접근성 서비스가 켜져 있지 않아요.")
-        val text = call.getString("text") ?: return call.reject("text가 필요해요.")
+        val text = call.getString("text") ?: return call.reject("text가 필요해요")
         call.resolve(JSObject().put("ok", svc.inputText(text)))
     }
 
@@ -240,8 +275,8 @@ class MonoPlugin : Plugin() {
             call.resolve(JSObject().put("ok", false).put("overlay", false))
             return
         }
-        MonoCursorOverlay.moveTo(context, x, y, label) {
-            call.resolve(JSObject().put("ok", true).put("overlay", true))
+        MonoCursorOverlay.moveTo(context, x, y, label) { ok ->
+            call.resolve(JSObject().put("ok", ok).put("overlay", ok))
         }
     }
 
@@ -257,10 +292,6 @@ class MonoPlugin : Plugin() {
             .put("accessibility", accessibilityEnabled())
             .put("capture", MonoScreenCaptureService.instance != null)
             .put("overlay", MonoCursorOverlay.canDraw(context)))
-    }
-
-    companion object {
-        private const val REQUEST_CAPTURE = 7311
     }
 
     private fun showPickleOverlay(ctx: Context, targetX: Float, targetY: Float) {
