@@ -491,7 +491,8 @@ class MonoWakePlugin : Plugin() {
             continuousActive = true
             continuousRestartPending = false
             continuousFailStreak = 0
-            continuousSeq = 0
+            // continuousSeq는 세션을 넘어 계속 증가시킨다. (중지→재개 뒤에도 JS의 seq 중복 제거와
+            // 어긋나지 않도록 여기서 0으로 되돌리지 않는다)
             continuousGen += 1
             val gen = continuousGen
             // 웨이크워드 마이크를 양보시키고, 앱이 백그라운드로 가도 마이크를 쓸 수 있게
