@@ -32,12 +32,25 @@ jobs:
       - name: Build debug APK
         working-directory: android
         run: ./gradlew assembleDebug
-      - name: Rename APK
+      - name: Restore signing keystore (from GitHub Secrets)
+        env:
+          SIGNING_KEYSTORE_B64: ${{ secrets.SIGNING_KEYSTORE_B64 }}
         run: |
-          base64 -d signing/keystore.b64 > /tmp/depiy.p12
+          if [ -z "$SIGNING_KEYSTORE_B64" ]; then
+            echo "SIGNING_KEYSTORE_B64 secret is missing"; exit 1
+          fi
+          printf '%s' "$SIGNING_KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/depiy.p12"
+          chmod 600 "$RUNNER_TEMP/depiy.p12"
+      - name: Sign APK
+        env:
+          SIGNING_KEYSTORE_PASS: ${{ secrets.SIGNING_KEYSTORE_PASS }}
+          SIGNING_KEY_ALIAS: ${{ secrets.SIGNING_KEY_ALIAS }}
+        run: |
+          if [ -z "$SIGNING_KEYSTORE_PASS" ]; then echo "SIGNING_KEYSTORE_PASS secret is missing"; exit 1; fi
           APKSIGNER=$(ls $ANDROID_HOME/build-tools/*/apksigner | sort -V | tail -1)
-          $APKSIGNER sign --ks /tmp/depiy.p12 --ks-pass pass:depiy2026 --ks-key-alias depiy --out mono-depiy.apk android/app/build/outputs/apk/debug/app-debug.apk
+          $APKSIGNER sign --ks "$RUNNER_TEMP/depiy.p12" --ks-pass env:SIGNING_KEYSTORE_PASS --ks-key-alias "${SIGNING_KEY_ALIAS:-depiy}" --out mono-depiy.apk android/app/build/outputs/apk/debug/app-debug.apk
           $APKSIGNER verify --print-certs mono-depiy.apk | head -3
+          rm -f "$RUNNER_TEMP/depiy.p12"
       - uses: actions/upload-artifact@v4
         with:
           name: mono-depiy-apk
