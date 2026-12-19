@@ -58,6 +58,7 @@ object MonoOverlay {
     private var waveView: WaveView? = null
     private var owlView: ImageView? = null
     private var recognizer: SpeechRecognizer? = null
+    private var offlineCapture: OfflineSpeechCapture? = null
     private var animators = mutableListOf<ValueAnimator>()
     @Volatile var showing = false
         private set
@@ -247,7 +248,92 @@ object MonoOverlay {
         main.post { islandText?.text = t }
     }
 
+    /**
+     * 웨이크 오버레이의 명령 듣기 진입점.
+     * 기본은 오프라인 Sherpa-ONNX(AudioRecord 직접 → 오디오 포커스 없음 → 유튜브·음악이 계속 재생).
+     * 모델이 없거나 설정이 system 이면 기존 Android SpeechRecognizer 로 폴백한다.
+     */
     private fun startCommandListening(context: Context) {
+        if (SherpaSpeech.enginePref(context) == SherpaSpeech.ENGINE_SHERPA && SherpaSpeech.available(context)) {
+            startOfflineCommandListening(context)
+            return
+        }
+        attempts += 1
+        startSystemCommandListening(context)
+    }
+
+    private fun startOfflineCommandListening(context: Context) {
+        if (!showing || commandDelivered) return
+        attempts += 1
+        val gen = attempts
+        val cap = OfflineSpeechCapture(
+            context.applicationContext,
+            continuous = false,
+            totalTimeoutMs = 8000,
+            partialEnabled = true,
+            enableAec = true,
+            onState = { st, _ ->
+                if (st == "processing") setIslandText("생각 중…")
+            },
+            onPartial = { text ->
+                if (showing && !commandDelivered && text.isNotBlank()) setIslandText(text)
+            },
+            onLevel = { level ->
+                main.post { waveView?.level = (0.15f + 0.85f * level).coerceIn(0.1f, 1f) }
+            },
+            onResult = { text ->
+                main.post {
+                    if (!showing || commandDelivered || gen != attempts) return@post
+                    val cmd = text.trim()
+                    if (cmd.isNotEmpty()) {
+                        commandDelivered = true
+                        main.removeCallbacks(timeoutRunnable)
+                        setIslandText(cmd)
+                        try { onCommand?.invoke(cmd) } catch (e: Exception) {}
+                        main.postDelayed({ dismiss() }, 1400)
+                    } else {
+                        // 빈 결과: 시스템 인식기가 있으면 한 번 폴백, 없으면 닫고 onIdle
+                        offlineCapture = null
+                        if (SpeechRecognizer.isRecognitionAvailable(context) && attempts < 4) {
+                            setIslandText("다시 들어볼게요")
+                            main.postDelayed({ if (showing && !commandDelivered) { attempts += 1; startSystemCommandListening(context.applicationContext) } }, 250)
+                        } else {
+                            idleClose("못 들었어요")
+                        }
+                    }
+                }
+            },
+            onTimeout = {
+                main.post { if (showing && !commandDelivered && gen == attempts) idleClose("못 들었어요") }
+            },
+            onError = { msg ->
+                main.post {
+                    if (!showing || commandDelivered || gen != attempts) return@post
+                    offlineCapture = null
+                    if (SpeechRecognizer.isRecognitionAvailable(context) && attempts < 4) {
+                        setIslandText("다시 들어볼게요")
+                        main.postDelayed({ if (showing && !commandDelivered) { attempts += 1; startSystemCommandListening(context.applicationContext) } }, 250)
+                    } else {
+                        idleClose("음성 인식 오류")
+                    }
+                }
+            }
+        )
+        offlineCapture = cap
+        cap.start()
+    }
+
+    private fun idleClose(text: String) {
+        setIslandText(text)
+        main.postDelayed({
+            if (showing && !commandDelivered) {
+                try { onIdle?.invoke() } catch (e: Exception) {}
+                dismiss()
+            }
+        }, 650)
+    }
+
+    private fun startSystemCommandListening(context: Context) {
         if (!SpeechRecognizer.isRecognitionAvailable(context)) {
             setIslandText("음성 인식을 쓸 수 없어요")
             main.postDelayed({
@@ -258,7 +344,6 @@ object MonoOverlay {
             }, 900)
             return
         }
-        attempts += 1
         try {
             recognizer?.destroy()
             recognizer = SpeechRecognizer.createSpeechRecognizer(context.applicationContext).apply {
@@ -353,6 +438,8 @@ object MonoOverlay {
             animators.forEach { try { it.cancel() } catch (e: Exception) {} }
             animators.clear()
             waveView?.stop()
+            try { offlineCapture?.cancel() } catch (e: Exception) {}
+            offlineCapture = null
             try { recognizer?.cancel(); recognizer?.destroy() } catch (e: Exception) {}
             recognizer = null
             val manager = wm

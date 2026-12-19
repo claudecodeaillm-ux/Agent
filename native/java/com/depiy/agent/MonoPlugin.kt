@@ -40,6 +40,8 @@ import org.json.JSONArray
 @CapacitorPlugin(name = "MonoPlugin")
 class MonoPlugin : Plugin() {
 
+    private val main = Handler(Looper.getMainLooper())
+
     private fun service(): MonoAccessibilityService? = MonoAccessibilityService.instance
 
     /** 실제 화면 픽셀 크기 (click_at 좌표 기준). */
@@ -193,11 +195,24 @@ class MonoPlugin : Plugin() {
 
     // ---- 화면 조작 세션 (Joyride식, 자체 구현) ----
 
-    /** MediaProjection 캡처 동의 창을 띄운다. 허용되면 캡처 서비스 시작. */
+    /**
+     * 접근성 서비스(Android 11+)가 연결돼 있으면 AccessibilityService.takeScreenshot 으로
+     * 바로 캡처할 수 있으므로 MediaProjection 동의 팝업을 띄우지 않는다.
+     * (접근성 권한을 한 번만 켜 두면 매번 "화면 공유" 팝업을 누를 필요가 없다)
+     */
+    private fun accessibilityScreenshotReady(): Boolean {
+        return Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && service() != null
+    }
+
+    /** 화면 캡처 준비: 접근성 자동 캡처면 팝업 없이 즉시 성공, 아니면 MediaProjection 동의 창을 띄운다. */
     @PluginMethod
     fun requestScreenCapture(call: PluginCall) {
+        if (accessibilityScreenshotReady()) {
+            call.resolve(JSObject().put("ok", true).put("already", true).put("mode", "accessibility"))
+            return
+        }
         if (MonoScreenCaptureService.instance != null) {
-            call.resolve(JSObject().put("ok", true).put("already", true))
+            call.resolve(JSObject().put("ok", true).put("already", true).put("mode", "mediaprojection"))
             return
         }
         val act = activity ?: return call.reject("액티비티를 찾을 수 없어요")
@@ -243,17 +258,65 @@ class MonoPlugin : Plugin() {
 
     @PluginMethod
     fun captureScreenshot(call: PluginCall) {
-        val svc = MonoScreenCaptureService.instance
-        val b64 = svc?.captureBase64()
-        if (svc == null || b64 == null) {
-            call.resolve(JSObject().put("ok", false)
-                .put("reason", if (svc == null) "not_started" else "no_frame"))
+        val maxW = call.getInt("maxWidth") ?: MonoScreenCaptureService.MAX_SEND_WIDTH
+        val quality = call.getInt("quality") ?: 65
+        // 1) 접근성 서비스 takeScreenshot 우선 (팝업 없음, Android 11+)
+        val a11y = if (accessibilityScreenshotReady()) service() else null
+        if (a11y != null) {
+            try {
+                a11y.captureScreenshot(maxW, quality) { shot ->
+                    if (shot.ok && shot.base64 != null) {
+                        call.resolve(JSObject().put("ok", true).put("base64", shot.base64)
+                            .put("width", shot.width).put("height", shot.height)
+                            .put("imageWidth", shot.imageWidth).put("imageHeight", shot.imageHeight)
+                            .put("mime", "image/jpeg").put("mode", "accessibility"))
+                        return@captureScreenshot
+                    }
+                    // 실패하면 MediaProjection 이 이미 떠 있을 때만 그쪽으로, 없으면 오류를 돌려준다
+                    val mp = MonoScreenCaptureService.instance
+                    if (mp != null) {
+                        Thread {
+                            val b64 = try { mp.captureBase64(maxW, quality) } catch (e: Exception) { null }
+                            main.post {
+                                if (b64 != null) {
+                                    call.resolve(JSObject().put("ok", true).put("base64", b64)
+                                        .put("width", mp.width).put("height", mp.height)
+                                        .put("imageWidth", mp.imageWidth).put("imageHeight", mp.imageHeight)
+                                        .put("mime", "image/jpeg").put("mode", "mediaprojection"))
+                                } else {
+                                    call.resolve(JSObject().put("ok", false).put("reason", "no_frame"))
+                                }
+                            }
+                        }.start()
+                    } else {
+                        call.resolve(JSObject().put("ok", false).put("reason", "screenshot_failed").put("error", shot.error))
+                    }
+                }
+            } catch (t: Throwable) {
+                call.resolve(JSObject().put("ok", false).put("reason", "screenshot_failed")
+                    .put("error", "${t.javaClass.simpleName}: ${t.message}"))
+            }
             return
         }
-        call.resolve(JSObject().put("ok", true).put("base64", b64)
-            .put("width", svc.width).put("height", svc.height)
-            .put("imageWidth", svc.imageWidth).put("imageHeight", svc.imageHeight)
-            .put("mime", "image/jpeg"))
+        // 2) 접근성 서비스가 없거나 Android 10 이하일 때만 기존 MediaProjection 캡처
+        val svc = MonoScreenCaptureService.instance
+        if (svc == null) {
+            call.resolve(JSObject().put("ok", false).put("reason", "not_started"))
+            return
+        }
+        Thread {
+            val b64 = try { svc.captureBase64(maxW, quality) } catch (e: Exception) { null }
+            main.post {
+                if (b64 == null) {
+                    call.resolve(JSObject().put("ok", false).put("reason", "no_frame"))
+                } else {
+                    call.resolve(JSObject().put("ok", true).put("base64", b64)
+                        .put("width", svc.width).put("height", svc.height)
+                        .put("imageWidth", svc.imageWidth).put("imageHeight", svc.imageHeight)
+                        .put("mime", "image/jpeg").put("mode", "mediaprojection"))
+                }
+            }
+        }.start()
     }
 
     @PluginMethod
@@ -431,9 +494,13 @@ class MonoPlugin : Plugin() {
 
     @PluginMethod
     fun sessionStatus(call: PluginCall) {
+        val a11yShot = accessibilityScreenshotReady()
         call.resolve(JSObject()
             .put("accessibility", accessibilityEnabled())
-            .put("capture", MonoScreenCaptureService.instance != null)
+            .put("capture", MonoScreenCaptureService.instance != null || a11yShot)
+            .put("mediaProjection", MonoScreenCaptureService.instance != null)
+            .put("screenshot", a11yShot)
+            .put("captureMode", if (a11yShot) "accessibility" else if (MonoScreenCaptureService.instance != null) "mediaprojection" else "none")
             .put("overlay", MonoCursorOverlay.canDraw(context))
             .put("statusOverlay", MonoStatusOverlay.canDraw(context))
             .put("pump", MonoWakeService.pumpHold))

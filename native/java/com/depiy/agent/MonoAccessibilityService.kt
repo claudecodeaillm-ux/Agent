@@ -6,17 +6,22 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.Bitmap
 import android.graphics.Path
 import android.graphics.Rect
+import android.hardware.HardwareBuffer
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.util.Base64
+import android.view.Display
 import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.ByteArrayOutputStream
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
@@ -497,6 +502,95 @@ class MonoAccessibilityService : AccessibilityService() {
     fun goBack(): Boolean = performGlobalAction(GLOBAL_ACTION_BACK)
 
     fun goHome(): Boolean = performGlobalAction(GLOBAL_ACTION_HOME)
+
+    // ---- 화면 캡처: AccessibilityService.takeScreenshot (Android 11+, MediaProjection 팝업 없음) ----
+    // 접근성 권한을 한 번만 켜 두면 매번 "화면 공유" 동의 팝업을 띄우지 않고 화면을 읽는다.
+    data class ShotResult(
+        val ok: Boolean,
+        val base64: String? = null,
+        val width: Int = 0,
+        val height: Int = 0,
+        val imageWidth: Int = 0,
+        val imageHeight: Int = 0,
+        val error: String = ""
+    )
+
+    @Volatile var lastShotError: String = ""
+        private set
+
+    fun canTakeScreenshotNow(): Boolean = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R
+
+    private fun describeShotError(code: Int): String = when (code) {
+        ERROR_TAKE_SCREENSHOT_INTERNAL_ERROR -> "internal_error"
+        ERROR_TAKE_SCREENSHOT_NO_ACCESSIBILITY_ACCESS -> "no_accessibility_access"
+        ERROR_TAKE_SCREENSHOT_INTERVAL_TIME_SHORT -> "interval_time_short"
+        else -> "error_$code"
+    }
+
+    /**
+     * 접근성 서비스의 takeScreenshot 으로 현재 화면을 캡처해 최대 maxWidth 폭 · JPEG quality 로
+     * base64(NO_WRAP) 로 돌려준다. 결과는 메인 스레드 callback 으로 전달된다.
+     */
+    fun captureScreenshot(maxWidth: Int = 540, quality: Int = 65, callback: (ShotResult) -> Unit) {
+        if (!canTakeScreenshotNow()) {
+            callback(ShotResult(false, error = "api_too_low"))
+            return
+        }
+        val maxRetry = 2
+        fun attempt(n: Int) {
+            try {
+                takeScreenshot(Display.DEFAULT_DISPLAY, mainExecutor, object : TakeScreenshotCallback {
+                    override fun onSuccess(screenshot: ScreenshotResult) {
+                        var hb: HardwareBuffer? = null
+                        try {
+                            hb = screenshot.hardwareBuffer
+                            val wrapped: Bitmap? = Bitmap.wrapHardwareBuffer(hb, screenshot.colorSpace)
+                            val sw: Bitmap? = wrapped?.copy(Bitmap.Config.ARGB_8888, false)
+                            if (sw == null) {
+                                callback(ShotResult(false, error = "empty_bitmap"))
+                                return
+                            }
+                            val fullW = sw.width
+                            val fullH = sw.height
+                            val scaled: Bitmap = if (fullW > maxWidth) {
+                                val h = (fullH.toFloat() * maxWidth / fullW).toInt().coerceAtLeast(1)
+                                val s = Bitmap.createScaledBitmap(sw, maxWidth, h, true)
+                                if (s !== sw) { try { sw.recycle() } catch (_: Throwable) {} }
+                                s
+                            } else sw
+                            val out = ByteArrayOutputStream()
+                            scaled.compress(Bitmap.CompressFormat.JPEG, quality, out)
+                            val b64 = Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP)
+                            val iw = scaled.width
+                            val ih = scaled.height
+                            try { if (scaled !== sw) scaled.recycle() } catch (_: Throwable) {}
+                            try { sw.recycle() } catch (_: Throwable) {}
+                            callback(ShotResult(true, b64, fullW, fullH, iw, ih))
+                        } catch (t: Throwable) {
+                            lastShotError = "convert_failed: ${t.javaClass.simpleName}: ${t.message}"
+                            callback(ShotResult(false, error = lastShotError))
+                        } finally {
+                            try { hb?.close() } catch (_: Throwable) {}
+                        }
+                    }
+
+                    override fun onFailure(errorCode: Int) {
+                        if (errorCode == ERROR_TAKE_SCREENSHOT_INTERVAL_TIME_SHORT && n < maxRetry) {
+                            // Android 는 takeScreenshot 호출 간격을 제한한다(≈1초) — 잠시 뒤 다시 시도
+                            Handler(Looper.getMainLooper()).postDelayed({ attempt(n + 1) }, 1100)
+                        } else {
+                            lastShotError = describeShotError(errorCode)
+                            callback(ShotResult(false, error = lastShotError))
+                        }
+                    }
+                })
+            } catch (t: Throwable) {
+                lastShotError = "throw: ${t.javaClass.simpleName}: ${t.message}"
+                callback(ShotResult(false, error = lastShotError))
+            }
+        }
+        attempt(0)
+    }
 
     /**
      * 포커스된 입력칸(없으면 화면의 첫 editable)에 텍스트를 넣는다.

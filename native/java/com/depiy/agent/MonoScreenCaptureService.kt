@@ -40,7 +40,7 @@ class MonoScreenCaptureService : Service() {
         const val EXTRA_DATA = "data"
         private const val CHANNEL_ID = "mono_screen"
         private const val NOTIF_ID = 4102
-        private const val MAX_SEND_WIDTH = 540
+        const val MAX_SEND_WIDTH = 540
     }
 
     private var projection: MediaProjection? = null

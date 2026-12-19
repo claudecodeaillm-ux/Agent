@@ -52,8 +52,17 @@ class MonoWakePlugin : Plugin() {
     private var wakeRequested = false      // JS가 hey mono(웨이크워드) 청취를 켜 둔 상태
     private val mutedStreams = ArrayList<Int>()
 
+    // ---- 오프라인 음성 인식(Sherpa-ONNX Whisper-tiny) ----
+    // 노래·영상이 멈추지 않게 AudioRecord 로 직접 듣는다(requestAudioFocus 없음).
+    private var offlineCapture: OfflineSpeechCapture? = null
+    private var offlineOnce: OfflineSpeechCapture? = null
+    private var speechEngineActive = ""    // "sherpa" | "system" — 지금 도는 연속 청취 엔진
+    private var onceOfflineActive = false
+
     override fun load() {
         super.load()
+        // 오프라인 음성 모델(Whisper-tiny)이 있으면 미리 백그라운드에서 데워 둔다
+        try { if (SherpaSpeech.enginePref(context) == SherpaSpeech.ENGINE_SHERPA) SherpaSpeech.warmup(context.applicationContext) } catch (e: Exception) {}
         // 저장된 웨이크워드 민감도를 먼저 적용해 서비스 시작 전부터 문턱이 맞도록 한다
         try {
             val lv = context.getSharedPreferences(MonoWakeService.PREFS_NAME, Context.MODE_PRIVATE)
@@ -172,7 +181,10 @@ class MonoWakePlugin : Plugin() {
                 showOverlay: function(){ return p.showOverlay(); },
                 wakeStatus: function(){ return p.wakeStatus ? p.wakeStatus() : Promise.resolve({}); },
                 setSensitivity: function(o){ return p.setSensitivity ? p.setSensitivity(o) : Promise.resolve({ ok: true }); },
-                bringToFront: function(){ return p.bringToFront ? p.bringToFront() : Promise.resolve({ ok: true }); }
+                bringToFront: function(){ return p.bringToFront ? p.bringToFront() : Promise.resolve({ ok: true }); },
+                speechStatus: function(){ return p.speechStatus ? p.speechStatus() : Promise.resolve({}); },
+                setSpeechEngine: function(o){ return p.setSpeechEngine ? p.setSpeechEngine(o) : Promise.resolve({ ok: true }); },
+                recognizeMusic: function(o){ return p.recognizeMusic ? p.recognizeMusic(o || {}) : Promise.reject(new Error('이 APK에는 노래 인식이 없어요')); }
               };
             })();
         """.trimIndent()
@@ -440,9 +452,15 @@ class MonoWakePlugin : Plugin() {
             if (continuousActive) stopContinuousInternal()
             listening = false
             onceCall = call
+            onceOfflineActive = false
             try { recognizer?.cancel() } catch (e: Exception) {}
             main.postDelayed({
-                if (onceCall == null) return@postDelayed
+                if (onceCall !== call) return@postDelayed
+                // 기본: 노래·영상이 안 멈추는 오프라인 Sherpa-ONNX. 모델이 없거나 설정이 system 이면 기존 경로.
+                if (useSherpa()) {
+                    beginOnceOffline(call)
+                    return@postDelayed
+                }
                 val r = ensureRecognizer()
                 if (r == null) {
                     // 인식 서비스를 찾을 수 없을 때 응답이 영영 안 오면 듣는 중 상태로 멈추므로 거절한다
@@ -462,6 +480,151 @@ class MonoWakePlugin : Plugin() {
         }
     }
 
+    // ================= 오프라인 음성 인식 (Sherpa-ONNX Whisper-tiny) =================
+    // Android 기본 SpeechRecognizer 는 켜질 때마다 오디오 포커스를 가져가 유튜브·음악을 멈추고,
+    // 클라우드 API 일일 한도도 있다. AudioRecord 로 직접 마이크를 읽고(VAD → 로컬 Whisper)
+    // 오디오 포커스를 절대 요청하지 않아 재생이 이어지고, 횟수 제한도 없다.
+
+    /** 설정(pref)이 sherpa 이고 모델이 APK 에 있을 때만 오프라인 엔진을 쓴다. */
+    private fun useSherpa(): Boolean {
+        if (SherpaSpeech.enginePref(context) != SherpaSpeech.ENGINE_SHERPA) return false
+        return SherpaSpeech.available(context)
+    }
+
+    private fun beginOnceOffline(call: PluginCall) {
+        if (MonoOverlay.showing) { try { MonoOverlay.dismiss() } catch (e: Exception) {} }
+        onceOfflineActive = true
+        MonoWakeService.micYielded = true
+        val cap = OfflineSpeechCapture(
+            context.applicationContext,
+            continuous = false,
+            totalTimeoutMs = 12000,
+            partialEnabled = false,
+            onResult = { text ->
+                main.post {
+                    if (onceCall === call) {
+                        onceCall = null
+                        onceOfflineActive = false
+                        offlineOnce = null
+                        MonoWakeService.micYielded = false
+                        call.resolve(JSObject().put("text", text).put("engine", "sherpa"))
+                    }
+                }
+            },
+            onError = { msg ->
+                main.post {
+                    if (onceCall === call) {
+                        onceCall = null
+                        onceOfflineActive = false
+                        offlineOnce = null
+                        MonoWakeService.micYielded = false
+                        call.reject("음성 인식 오류: $msg")
+                    }
+                }
+            },
+            onTimeout = {
+                main.post {
+                    if (onceCall === call) {
+                        onceCall = null
+                        onceOfflineActive = false
+                        offlineOnce = null
+                        MonoWakeService.micYielded = false
+                        call.resolve(JSObject().put("text", "").put("engine", "sherpa"))
+                    }
+                }
+            }
+        )
+        offlineOnce = cap
+        cap.start()
+    }
+
+    /** { pref, engine, sherpaAvailable, assetModel, loaded, lastError } */
+    @PluginMethod
+    fun speechStatus(call: PluginCall) {
+        val pref = SherpaSpeech.enginePref(context)
+        call.resolve(JSObject()
+            .put("pref", pref)
+            .put("engine", if (useSherpa()) "sherpa" else "system")
+            .put("sherpaAvailable", SherpaSpeech.available(context))
+            .put("assetModel", SherpaSpeech.assetModelPresent(context))
+            .put("loaded", SherpaSpeech.isLoaded())
+            .put("lastError", SherpaSpeech.lastError))
+    }
+
+    /** 오프라인 음성 인식 엔진 선택: { engine: "sherpa" | "system" } */
+    @PluginMethod
+    fun setSpeechEngine(call: PluginCall) {
+        val raw = call.getString("engine") ?: call.getString("mode") ?: SherpaSpeech.ENGINE_SHERPA
+        val e = if (raw == SherpaSpeech.ENGINE_SYSTEM) SherpaSpeech.ENGINE_SYSTEM else SherpaSpeech.ENGINE_SHERPA
+        SherpaSpeech.setEnginePref(context, e)
+        if (e == SherpaSpeech.ENGINE_SHERPA) SherpaSpeech.warmup(context.applicationContext)
+        call.resolve(JSObject().put("ok", true).put("engine", e).put("pref", e)
+            .put("sherpaAvailable", SherpaSpeech.available(context)))
+    }
+
+    // ---- 오픈소스 Shazam 음악 인식: recognizeMusic ----
+    @PluginMethod
+    fun recognizeMusic(call: PluginCall) {
+        if (getPermissionState("microphone") != PermissionState.GRANTED) {
+            requestPermissionForAlias("microphone", call, "micMusicCallback")
+            return
+        }
+        startMusicRecognition(call)
+    }
+
+    @PermissionCallback
+    fun micMusicCallback(call: PluginCall) {
+        if (getPermissionState("microphone") == PermissionState.GRANTED) startMusicRecognition(call)
+        else call.reject("마이크 권한이 필요해요.")
+    }
+
+    private fun startMusicRecognition(call: PluginCall) {
+        main.post {
+            // 다른 청취가 마이크를 쓰고 있으면 잠시 멈춘다
+            if (continuousActive) stopContinuousInternal()
+            if (onceOfflineActive) {
+                try { offlineOnce?.cancel() } catch (e: Exception) {}
+                offlineOnce = null
+                onceOfflineActive = false
+                onceCall?.let { c -> onceCall = null; c.reject("노래 인식을 시작했어요") }
+                MonoWakeService.micYielded = false
+            }
+            listening = false
+            try { recognizer?.cancel() } catch (e: Exception) {}
+            val dur = call.getInt("durationMs") ?: MonoMusicRecognizer.DEFAULT_DURATION_MS
+            val started = MonoMusicRecognizer.recognize(
+                context.applicationContext,
+                durationMs = dur,
+                onProgress = { msg ->
+                    val d = JSObject().put("state", msg)
+                    notifyListeners("musicState", d)
+                    dispatchWeb("mono:music-state", d)
+                },
+                callback = { res ->
+                    main.post {
+                        val out = JSObject()
+                            .put("ok", true)
+                            .put("found", res.found)
+                            .put("title", res.match?.title ?: "")
+                            .put("artist", res.match?.artist ?: "")
+                            .put("album", res.match?.album ?: "")
+                            .put("releaseDate", res.match?.releaseDate ?: "")
+                            .put("genre", res.match?.genre ?: "")
+                            .put("coverArt", res.match?.coverArt ?: "")
+                            .put("shazamUrl", res.match?.shazamUrl ?: "")
+                            .put("message", res.message)
+                            .put("statusCode", res.statusCode)
+                            .put("engine", "shazam-oss")
+                        call.resolve(out)
+                    }
+                }
+            )
+            if (!started) {
+                // 이미 다른 인식이 돌고 있으면 recognize() 가 callback 을 즉시 불렀다
+            }
+        }
+    }
+
     // ---- 연속 음성 청취 (startContinuousListening / stopContinuousListening) ----
     //
     // Android 내장 SpeechRecognizer는 한 문장이 끝나면 onResults/onError로 스스로 멈춘다.
@@ -471,6 +634,7 @@ class MonoWakePlugin : Plugin() {
     // 이벤트: continuousResult {text, seq} / continuousPartial {text} / continuousState {state, active, message?}
 
     private fun continuousAvailable(): Boolean {
+        if (useSherpa()) return true
         return try { SpeechRecognizer.isRecognitionAvailable(context) } catch (e: Exception) { false }
     }
 
@@ -598,12 +762,20 @@ class MonoWakePlugin : Plugin() {
                 call.resolve(JSObject().put("ok", true).put("active", true).put("already", true))
                 return@post
             }
+            // 기본: 오프라인 Sherpa-ONNX(AudioRecord 직접, 오디오 포커스 없음 → 노래·영상 안 멈춤)
+            if (useSherpa()) {
+                // 웨이크 오버레이가 명령을 듣고 있었다면 정리하고 마이크를 넘겨받는다
+                if (MonoOverlay.showing) { try { MonoOverlay.dismiss() } catch (e: Exception) {} }
+                beginContinuousOffline(call)
+                return@post
+            }
             if (ensureContinuousRecognizer() == null) {
                 call.reject("이 기기에서는 음성 인식을 쓸 수 없어요")
                 return@post
             }
             // 웨이크 오버레이가 명령을 듣고 있었다면 정리하고 마이크를 넘겨받는다
             if (MonoOverlay.showing) { try { MonoOverlay.dismiss() } catch (e: Exception) {} }
+            speechEngineActive = "system"
             continuousActive = true
             continuousRestartPending = false
             continuousFailStreak = 0
@@ -644,10 +816,52 @@ class MonoWakePlugin : Plugin() {
         }
     }
 
-    /** { active, available } */
+    private fun beginContinuousOffline(call: PluginCall) {
+        continuousActive = true
+        continuousRestartPending = false
+        continuousFailStreak = 0
+        continuousGen += 1
+        val gen = continuousGen
+        speechEngineActive = "sherpa"
+        MonoWakeService.micYielded = true
+        startWakeServiceForHold()
+        muteBeeps(false)   // 오프라인 엔진은 SpeechRecognizer 비프음이 없으니 스트림 뮤트 불필요
+        emitContinuousState("listening", null, true)
+        val cap = OfflineSpeechCapture(
+            context.applicationContext,
+            continuous = true,
+            silenceMs = 700,
+            onState = { st, msg ->
+                main.post {
+                    if (continuousActive && gen == continuousGen && (st == "listening" || st == "processing")) {
+                        emitContinuousState(st, msg, true)
+                    }
+                }
+            },
+            onPartial = { text ->
+                main.post { if (continuousActive && gen == continuousGen) emitContinuousPartial(text) }
+            },
+            onResult = { text ->
+                main.post { if (continuousActive && gen == continuousGen) emitContinuousResult(text) }
+            },
+            onError = { msg ->
+                main.post {
+                    if (continuousActive && gen == continuousGen) emitContinuousState("error", msg, true)
+                }
+            }
+        )
+        offlineCapture = cap
+        cap.start()
+        call.resolve(JSObject().put("ok", true).put("active", true).put("engine", "sherpa"))
+    }
+
+    /** { active, available, engine, pref, sherpaAvailable } */
     @PluginMethod
     fun continuousStatus(call: PluginCall) {
-        call.resolve(JSObject().put("active", continuousActive).put("available", continuousAvailable()))
+        call.resolve(JSObject().put("active", continuousActive).put("available", continuousAvailable())
+            .put("engine", if (continuousActive) speechEngineActive else if (useSherpa()) "sherpa" else "system")
+            .put("pref", SherpaSpeech.enginePref(context))
+            .put("sherpaAvailable", SherpaSpeech.available(context)))
     }
 
     private fun stopContinuousInternal() {
@@ -656,9 +870,12 @@ class MonoWakePlugin : Plugin() {
         continuousGen += 1
         continuousRestartPending = false
         continuousFailStreak = 0
+        try { offlineCapture?.cancel() } catch (e: Exception) {}
+        offlineCapture = null
         try { continuousRec?.cancel() } catch (e: Exception) {}
         try { continuousRec?.destroy() } catch (e: Exception) {}
         continuousRec = null
+        speechEngineActive = ""
         muteBeeps(false)
         // 웨이크워드 마이크 양보 해제. 웨이크워드 청취를 켜 둔 상태면 서비스가 다시 듣고,
         // 아니면 포그라운드 서비스를 내려 알림도 사라지게 한다.
@@ -760,6 +977,9 @@ class MonoWakePlugin : Plugin() {
         listening = false
         wakeRequested = false
         if (continuousActive) stopContinuousInternal()
+        try { offlineOnce?.cancel() } catch (e: Exception) {}
+        offlineOnce = null
+        onceOfflineActive = false
         try { recognizer?.destroy() } catch (e: Exception) {}
         recognizer = null
         super.handleOnDestroy()
