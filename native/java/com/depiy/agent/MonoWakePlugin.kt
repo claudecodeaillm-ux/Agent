@@ -1,6 +1,7 @@
 package com.depiy.agent
 
 import android.Manifest
+import android.content.Context
 import android.content.Intent
 import android.media.AudioManager
 import android.media.ToneGenerator
@@ -40,6 +41,16 @@ class MonoWakePlugin : Plugin() {
     private var listening = false          // 상시 청취 중
     private var onceCall: PluginCall? = null
     private var restartPending = false
+
+    // ---- 연속 음성 청취 (사용자가 끌 때까지 계속 듣는다) ----
+    private var continuousRec: SpeechRecognizer? = null
+    @Volatile private var continuousActive = false
+    private var continuousRestartPending = false
+    private var continuousFailStreak = 0
+    private var continuousGen = 0L
+    private var continuousSeq = 0
+    private var wakeRequested = false      // JS가 hey mono(웨이크워드) 청취를 켜 둔 상태
+    private val mutedStreams = ArrayList<Int>()
 
     override fun load() {
         super.load()
@@ -105,6 +116,10 @@ class MonoWakePlugin : Plugin() {
                 stop: function(){ return p.stop(); },
                 listenOnce: function(){ return p.listenOnce().then(function(r){ return (r && r.text) || ''; }); },
                 addListener: function(ev, fn){ return p.addListener(ev, fn); },
+                startContinuousListening: function(){ return p.startContinuousListening(); },
+                stopContinuousListening: function(){ return p.stopContinuousListening(); },
+                continuousStatus: function(){ return p.continuousStatus(); },
+                isContinuousListening: function(){ return p.continuousStatus().then(function(r){ return !!(r && r.active); }); },
                 overlayStatus: function(){ return p.overlayStatus(); },
                 requestOverlay: function(){ return p.requestOverlay(); },
                 showOverlay: function(){ return p.showOverlay(); }
@@ -261,6 +276,7 @@ class MonoWakePlugin : Plugin() {
     }
 
     private fun startListening(call: PluginCall) {
+        wakeRequested = true
         injectWrapper()
         if (!MonoOverlay.canDraw(context)) {
             // 다른 앱 위 오버레이를 쓰려면 권한 필요 -> 설정 화면 안내
@@ -280,12 +296,10 @@ class MonoWakePlugin : Plugin() {
     fun stop(call: PluginCall) {
         main.post {
             listening = false
+            wakeRequested = false
             try { recognizer?.cancel() } catch (e: Exception) {}
-            try {
-                context.startService(
-                    android.content.Intent(context, MonoWakeService::class.java).setAction("STOP")
-                )
-            } catch (e: Exception) {}
+            // 연속 청취 중에는 포그라운드 서비스(마이크 타입)를 유지한다
+            if (!continuousActive) sendStopToWakeService()
             call.resolve(JSObject().put("ok", true))
         }
     }
@@ -307,6 +321,8 @@ class MonoWakePlugin : Plugin() {
 
     private fun beginOnce(call: PluginCall) {
         main.post {
+            // 연속 청취 중이면 잠시 멈추고 1회 듣기로 넘어간다 (인식기 두 개가 마이크를 다투지 않게)
+            if (continuousActive) stopContinuousInternal()
             listening = false
             onceCall = call
             try { recognizer?.cancel() } catch (e: Exception) {}
@@ -331,8 +347,298 @@ class MonoWakePlugin : Plugin() {
         }
     }
 
+    // ---- 연속 음성 청취 (startContinuousListening / stopContinuousListening) ----
+    //
+    // Android 내장 SpeechRecognizer는 한 문장이 끝나면 onResults/onError로 스스로 멈춘다.
+    // 그래서 결과·오류·종료마다 짧은 간격으로 다시 startListening해서 끄기 전까지 계속 듣는다.
+    // 침묵(no-match/timeout)은 오류로 세지 않고 빠르게 재시작하고, 실제 오류는 점점 긴
+    // 백오프를 둔다. 같은 오류가 연속되면 인식기를 새로 만들어 망가진 인스턴스를 버린다.
+    // 이벤트: continuousResult {text, seq} / continuousPartial {text} / continuousState {state, active, message?}
+
+    private fun continuousAvailable(): Boolean {
+        return try { SpeechRecognizer.isRecognitionAvailable(context) } catch (e: Exception) { false }
+    }
+
+    private fun continuousIntent(): Intent =
+        Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE, "ko-KR")
+            putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
+            putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 3)
+            // 문장이 끝나면 빨리 확정하고 다음 발화를 받도록 짧게
+            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, 400L)
+            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 750L)
+            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 450L)
+        }
+
+    private fun ensureContinuousRecognizer(): SpeechRecognizer? {
+        continuousRec?.let { return it }
+        if (!continuousAvailable()) return null
+        return try {
+            SpeechRecognizer.createSpeechRecognizer(context).also {
+                it.setRecognitionListener(continuousListener)
+                continuousRec = it
+            }
+        } catch (e: Exception) {
+            null
+        }
+    }
+
+    private fun dispatchWeb(eventName: String, data: JSObject) {
+        val js = "window.dispatchEvent(new CustomEvent('" + eventName + "',{detail:" + data.toString() + "}));"
+        main.post {
+            try { bridge.webView.evaluateJavascript(js, null) } catch (e: Exception) {}
+        }
+    }
+
+    private fun emitContinuousState(stateName: String, message: String? = null, active: Boolean = continuousActive) {
+        val d = JSObject().put("state", stateName).put("active", active)
+        if (!message.isNullOrEmpty()) d.put("message", message)
+        notifyListeners("continuousState", d)
+        dispatchWeb("mono:voice-state", d)
+    }
+
+    private fun emitContinuousPartial(text: String) {
+        val d = JSObject().put("text", text)
+        notifyListeners("continuousPartial", d)
+        dispatchWeb("mono:voice-partial", d)
+    }
+
+    private fun emitContinuousResult(text: String) {
+        continuousSeq += 1
+        val d = JSObject().put("text", text).put("seq", continuousSeq)
+        notifyListeners("continuousResult", d)
+        dispatchWeb("mono:voice-result", d)
+    }
+
+    /** SpeechRecognizer가 시작·종료 때 내는 비프음 최소화: 알림·시스템 스트림을 세션 동안만 뮤트 */
+    private fun muteBeeps(mute: Boolean) {
+        val am = try { context.getSystemService(Context.AUDIO_SERVICE) as AudioManager } catch (e: Exception) { null } ?: return
+        if (mute) {
+            if (mutedStreams.isNotEmpty()) return
+            for (stream in intArrayOf(AudioManager.STREAM_NOTIFICATION, AudioManager.STREAM_SYSTEM)) {
+                try {
+                    if (!am.isStreamMute(stream)) {
+                        am.adjustStreamVolume(stream, AudioManager.ADJUST_MUTE, 0)
+                        mutedStreams.add(stream)
+                    }
+                } catch (e: Exception) {}
+            }
+        } else {
+            for (stream in mutedStreams) {
+                try { am.adjustStreamVolume(stream, AudioManager.ADJUST_UNMUTE, 0) } catch (e: Exception) {}
+            }
+            mutedStreams.clear()
+        }
+    }
+
+    private fun startWakeServiceForHold() {
+        try {
+            val it = Intent(context, MonoWakeService::class.java)
+            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
+                context.startForegroundService(it)
+            } else {
+                context.startService(it)
+            }
+        } catch (e: Exception) {}
+    }
+
+    private fun sendStopToWakeService() {
+        try {
+            context.startService(
+                Intent(context, MonoWakeService::class.java).setAction("STOP")
+            )
+        } catch (e: Exception) {}
+    }
+
+    private fun stopWakeServiceQuietly() {
+        try {
+            context.stopService(Intent(context, MonoWakeService::class.java))
+        } catch (e: Exception) {}
+    }
+
+    @PluginMethod
+    fun startContinuousListening(call: PluginCall) {
+        if (getPermissionState("microphone") != PermissionState.GRANTED) {
+            requestPermissionForAlias("microphone", call, "micContinuousCallback")
+            return
+        }
+        beginContinuous(call)
+    }
+
+    @PermissionCallback
+    fun micContinuousCallback(call: PluginCall) {
+        if (getPermissionState("microphone") == PermissionState.GRANTED) beginContinuous(call)
+        else call.reject("마이크 권한이 필요해요.")
+    }
+
+    private fun beginContinuous(call: PluginCall) {
+        main.post {
+            onceCall?.let { c ->
+                onceCall = null
+                c.reject("연속 청취로 전환됐어요")
+            }
+            if (continuousActive) {
+                call.resolve(JSObject().put("ok", true).put("active", true).put("already", true))
+                return@post
+            }
+            if (ensureContinuousRecognizer() == null) {
+                call.reject("이 기기에서는 음성 인식을 쓸 수 없어요")
+                return@post
+            }
+            // 웨이크 오버레이가 명령을 듣고 있었다면 정리하고 마이크를 넘겨받는다
+            if (MonoOverlay.showing) { try { MonoOverlay.dismiss() } catch (e: Exception) {} }
+            continuousActive = true
+            continuousRestartPending = false
+            continuousFailStreak = 0
+            continuousSeq = 0
+            continuousGen += 1
+            val gen = continuousGen
+            // 웨이크워드 마이크를 양보시키고, 앱이 백그라운드로 가도 마이크를 쓸 수 있게
+            // 포그라운드 서비스(마이크 타입)를 유지한다.
+            MonoWakeService.micYielded = true
+            startWakeServiceForHold()
+            muteBeeps(true)
+            emitContinuousState("listening", null, true)
+            try {
+                val r = continuousRec
+                if (r == null) {
+                    emitContinuousState("error", "음성 인식기를 만들지 못했어요", true)
+                    scheduleContinuousRestart(600, gen)
+                } else {
+                    r.startListening(continuousIntent())
+                }
+            } catch (e: Exception) {
+                scheduleContinuousRestart(500, gen)
+            }
+            call.resolve(JSObject().put("ok", true).put("active", true))
+        }
+    }
+
+    @PluginMethod
+    fun stopContinuousListening(call: PluginCall) {
+        main.post {
+            stopContinuousInternal()
+            call.resolve(JSObject().put("ok", true).put("active", false))
+        }
+    }
+
+    /** { active, available } */
+    @PluginMethod
+    fun continuousStatus(call: PluginCall) {
+        call.resolve(JSObject().put("active", continuousActive).put("available", continuousAvailable()))
+    }
+
+    private fun stopContinuousInternal() {
+        val was = continuousActive
+        continuousActive = false
+        continuousGen += 1
+        continuousRestartPending = false
+        continuousFailStreak = 0
+        try { continuousRec?.cancel() } catch (e: Exception) {}
+        try { continuousRec?.destroy() } catch (e: Exception) {}
+        continuousRec = null
+        muteBeeps(false)
+        // 웨이크워드 마이크 양보 해제. 웨이크워드 청취를 켜 둔 상태면 서비스가 다시 듣고,
+        // 아니면 포그라운드 서비스를 내려 알림도 사라지게 한다.
+        MonoWakeService.micYielded = false
+        if (wakeRequested) startWakeServiceForHold() else stopWakeServiceQuietly()
+        if (was) emitContinuousState("stopped", null, false)
+    }
+
+    private fun scheduleContinuousRestart(delayMs: Long, gen: Long) {
+        if (!continuousActive || gen != continuousGen || continuousRestartPending) return
+        continuousRestartPending = true
+        main.postDelayed({
+            if (gen != continuousGen) return@postDelayed
+            continuousRestartPending = false
+            if (!continuousActive) return@postDelayed
+            val r = ensureContinuousRecognizer()
+            if (r == null) {
+                emitContinuousState("error", "이 기기에서는 음성 인식을 쓸 수 없어요", false)
+                stopContinuousInternal()
+                return@postDelayed
+            }
+            try {
+                r.startListening(continuousIntent())
+            } catch (e: Exception) {
+                continuousFailStreak += 1
+                scheduleContinuousRestart(minOf(500L + continuousFailStreak * 400L, 3000L), gen)
+            }
+        }, delayMs)
+    }
+
+    private val continuousListener = object : RecognitionListener {
+        override fun onReadyForSpeech(params: Bundle?) {
+            if (continuousActive) emitContinuousState("listening", null, true)
+        }
+        override fun onBeginningOfSpeech() {}
+        override fun onRmsChanged(rmsdB: Float) {}
+        override fun onBufferReceived(buffer: ByteArray?) {}
+        override fun onEndOfSpeech() {
+            if (continuousActive) emitContinuousState("processing", null, true)
+        }
+        override fun onEvent(eventType: Int, params: Bundle?) {}
+
+        override fun onError(error: Int) {
+            if (!continuousActive) return
+            if (error == SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS) {
+                emitContinuousState("error", "마이크 권한이 없어요", false)
+                stopContinuousInternal()
+                return
+            }
+            val gen = continuousGen
+            val silence = error == SpeechRecognizer.ERROR_NO_MATCH ||
+                error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT
+            if (silence) {
+                // 아무 말도 안 한 것은 정상 — 짧게 쉬고 바로 다시 듣는다
+                continuousFailStreak = 0
+                scheduleContinuousRestart(180, gen)
+                return
+            }
+            continuousFailStreak += 1
+            val delay = when (error) {
+                SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> 650L
+                SpeechRecognizer.ERROR_CLIENT,
+                SpeechRecognizer.ERROR_SERVER,
+                SpeechRecognizer.ERROR_NETWORK,
+                SpeechRecognizer.ERROR_NETWORK_TIMEOUT -> minOf(350L + continuousFailStreak * 500L, 4000L)
+                else -> minOf(350L + continuousFailStreak * 400L, 3000L)
+            }
+            // ERROR_CLIENT 등으로 인식기 인스턴스가 망가진 경우가 있어 연속 실패하면 새로 만든다
+            if (continuousFailStreak >= 3) {
+                val dead = continuousRec
+                continuousRec = null
+                continuousFailStreak = 0
+                main.post { try { dead?.destroy() } catch (e: Exception) {} }
+            }
+            if (delay >= 800L) emitContinuousState("restarting", null, true)
+            scheduleContinuousRestart(delay, gen)
+        }
+
+        override fun onPartialResults(partialResults: Bundle?) {
+            if (!continuousActive) return
+            val texts = partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION) ?: return
+            val text = texts.firstOrNull { it != null && it.isNotBlank() }?.trim().orEmpty()
+            if (text.isNotEmpty()) emitContinuousPartial(text)
+        }
+
+        override fun onResults(results: Bundle?) {
+            if (!continuousActive) return
+            val gen = continuousGen
+            val texts = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION) ?: arrayListOf()
+            val text = texts.firstOrNull { it != null && it.isNotBlank() }?.trim().orEmpty()
+            continuousFailStreak = 0
+            if (text.isNotEmpty()) emitContinuousResult(text)
+            emitContinuousState("listening", null, true)
+            scheduleContinuousRestart(200, gen)
+        }
+    }
+
     override fun handleOnDestroy() {
         listening = false
+        wakeRequested = false
+        if (continuousActive) stopContinuousInternal()
         try { recognizer?.destroy() } catch (e: Exception) {}
         recognizer = null
         super.handleOnDestroy()

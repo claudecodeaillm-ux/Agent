@@ -28,6 +28,9 @@ class MonoWakeService : Service() {
     companion object {
         var onWake: ((Float) -> Unit)? = null
         @Volatile var running = false
+        /** 연속 음성 청취(MonoWakePlugin.startContinuousListening)가 마이크를 쓰는 동안 true.
+         *  그동안은 웨이크워드 AudioRecord를 멈춰 마이크를 양보하고, false가 되면 다시 듣는다. */
+        @Volatile var micYielded = false
         private const val CHANNEL_ID = "mono_wake"
         private const val NOTIF_ID = 2026
         private const val THRESHOLD = 0.5f
@@ -64,7 +67,7 @@ class MonoWakeService : Service() {
         )
         val notif: Notification = Notification.Builder(this, CHANNEL_ID)
             .setContentTitle("모노드피가 듣고 있어요")
-            .setContentText("\"hey mono\"라고 불러보세요")
+            .setContentText(if (micYielded) "연속 청취 중 · 끄려면 모노드피에서 중지하세요" else "\"hey mono\"라고 불러보세요")
             .setSmallIcon(android.R.drawable.ic_btn_speak_now)
             .setContentIntent(openIntent)
             .setOngoing(true)
@@ -76,10 +79,17 @@ class MonoWakeService : Service() {
         }
     }
 
+    private fun micBusy(): Boolean = MonoOverlay.showing || micYielded
+
     private fun listenLoop() {
         var engine: WakeWordEngine? = null
         var record: AudioRecord? = null
         try {
+            // 연속 청취가 마이크를 쓰는 동안에는 엔진·레코더를 만들지 않고 기다린다
+            while (!stopFlag && micBusy()) {
+                try { Thread.sleep(60) } catch (e: InterruptedException) { break }
+            }
+            if (stopFlag) return
             engine = WakeWordEngine(applicationContext)
             val minBuf = AudioRecord.getMinBufferSize(
                 16000, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT
@@ -99,14 +109,14 @@ class MonoWakeService : Service() {
             if (recording) {
                 val pcm = ShortArray(1280)
                 while (!stopFlag) {
-                    // 웨이크 직후 오버레이가 명령을 듣는 동안에는 마이크를 양보했다가,
-                    // 오버레이가 닫히면 다시 웨이크워드 청취를 재개한다.
-                    if (MonoOverlay.showing) {
+                    // 웨이크 직후 오버레이가 명령을 듣는 동안, 또는 연속 음성 청취 중에는 마이크를
+                    // 양보했다가 끝나면 다시 웨이크워드 청취를 재개한다.
+                    if (micBusy()) {
                         if (recording) {
                             try { record.stop() } catch (e: Exception) {}
                             recording = false
                         }
-                        while (MonoOverlay.showing && !stopFlag) {
+                        while (micBusy() && !stopFlag) {
                             try { Thread.sleep(60) } catch (e: InterruptedException) { break }
                         }
                         if (stopFlag) break
