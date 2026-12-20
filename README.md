@@ -80,6 +80,13 @@ B.addListener("browserState", s => { /* url, title, canGoBack, canGoForward, loa
 피클 오버레이는 "다른 앱 위에 표시" 권한이 필요합니다. 없으면
 `showPickle`이 권한 설정 화면을 열고 `{ ok: false, overlay: false }`를 반환합니다.
 
+## ⚡ 초고속 화면 조작 모드 (2026-12-20)
+
+- **연속 배치 액션**: AI가 `{"actions":[{...},{...},...]}` 로 최대 5개 동작(누르기 → 입력 → 엔터 등)을 한 번에 돌려주면 100~180ms 간격으로 이어서 실행합니다. `launch_app` 직후에는 창 전환을 최대 600ms 확인하고, 중간 동작이 실패하면 남은 배치를 멈추고 화면을 다시 읽어 재판단합니다.
+- **텍스트 우선 고속 모드(기본 ON, 설정 → 에이전트 탭에서 토글)**: 매 단계 스크린샷 대신 접근성 노드(텍스트·설명·누를 수 있음·입력 가능·중심 좌표·패키지명)만 보내고 스텝 간 300ms(`launch_app` 뒤 700ms)로 이어갑니다. 접근성 노드가 3개 미만이거나 직전 동작이 실패했거나 AI가 `{"action":"need_screenshot"}` 를 요청할 때만 `captureScreenshot()` 으로 스크린샷을 찍어 비전 모델에 다시 묻습니다. (설정 키 `localStorage.mono_fast_mode`, `0`이면 기존 매 단계 스크린샷 방식)
+- **0초 딥링크/로컬 즉발**: “유튜브에서 OO 검색해줘/틀어줘”, “쿠팡에서 OO 검색해줘”, “네이버/구글에서 OO 검색해줘”, “유튜브 열어줘” 는 모델 호출 없이 `MonoPlugin.openUrl`(Intent.ACTION_VIEW)로 바로 열고, 인앱 브라우저가 열려 있으면 `MonoBrowser.navigate` 로 바로 이동합니다.
+- **WebView DOM 직접 제어**: `MonoBrowserPlugin.evalJs({code})` / `window.MonoBrowser.evalJs(code)` 추가. 인앱 브라우저가 활성 상태면 `click_text`·`input_text`·`key` 가 페이지 DOM을 먼저 조작하고, AI는 `{"action":"eval_js","code":"..."}` 도 쓸 수 있습니다.
+
 ## 초대장 시스템 (Supabase)
 
 `supabase/invites.sql`을 Supabase SQL Editor에서 한 번 실행하세요.

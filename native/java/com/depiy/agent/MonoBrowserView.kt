@@ -348,6 +348,20 @@ class MonoBrowserView(private val activity: Activity) {
         return state()
     }
 
+    /** 페이지 안에서 JS를 실행하고 결과(JSON 문자열)를 콜백으로 돌려준다. UI 스레드에서 호출해야 한다. */
+    fun evalJs(code: String, callback: (String?) -> Unit) {
+        val wv = webView
+        if (wv == null) {
+            callback(null)
+            return
+        }
+        try {
+            wv.evaluateJavascript(code) { value -> callback(value) }
+        } catch (_: Exception) {
+            callback(null)
+        }
+    }
+
     private fun destroyInternal() {
         val wv = webView
         webView = null

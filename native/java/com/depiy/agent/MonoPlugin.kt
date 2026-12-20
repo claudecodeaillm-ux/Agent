@@ -186,6 +186,33 @@ class MonoPlugin : Plugin() {
     }
 
     /**
+     * 딥링크/외부 URL을 Android 인텐트(Intent.ACTION_VIEW)로 바로 연다.
+     * "유튜브에서 OO 검색해줘" 같은 명령을 모델 호출 없이 0초에 여는 데 쓴다.
+     * https 주소는 유튜브·쿠팡 등 설치된 앱의 앱 링크로 연결되고, 없으면 기본 브라우저로 열린다.
+     */
+    @PluginMethod
+    fun openUrl(call: PluginCall) {
+        val raw = (call.getString("url") ?: "").trim()
+        val url = MonoBrowserUtils.safeHttpUrl(raw)
+        if (url == null) {
+            call.resolve(JSObject().put("ok", false).put("error", "http/https 주소만 열 수 있어요."))
+            return
+        }
+        try {
+            val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url))
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED)
+            val svc = service()
+            if (svc != null) svc.startActivity(intent) else context.startActivity(intent)
+            call.resolve(
+                JSObject().put("ok", true).put("url", url)
+                    .put("via", if (svc != null) "accessibility-intent" else "intent")
+            )
+        } catch (t: Throwable) {
+            call.resolve(JSObject().put("ok", false).put("error", t.message ?: "URL을 열지 못했어요."))
+        }
+    }
+
+    /**
      * 피클 커서를 오버레이로 띄워 (x, y)까지 날아가 클릭하는 연출.
      * "다른 앱 위에 표시" 권한이 없으면 권한 설정 화면을 열고 overlay:false로 응답한다.
      */

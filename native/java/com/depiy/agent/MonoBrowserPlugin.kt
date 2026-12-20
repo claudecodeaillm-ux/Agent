@@ -175,6 +175,45 @@ class MonoBrowserPlugin : Plugin() {
         }
     }
 
+    /** 인앱 WebView 페이지 안에서 JS를 실행한다. 검색창·버튼을 DOM으로 직접 조작할 때 쓴다. */
+    @PluginMethod
+    fun evalJs(call: PluginCall) {
+        val rawCode = call.getString("code")?.trim().orEmpty()
+        val problem = MonoFastUtils.evalCodeProblem(rawCode)
+        if (problem != null) {
+            call.resolve(JSObject().put("ok", false).put("reason", "invalid_code").put("error", problem))
+            return
+        }
+        val act = activity ?: return call.reject("액티비티를 찾을 수 없어요")
+        val b = browser
+        if (b == null || !b.hasWebView()) {
+            call.resolve(JSObject().put("ok", false).put("reason", "no_webview").put("error", "인앱 브라우저가 열려 있지 않아요"))
+            return
+        }
+        act.runOnUiThread {
+            try {
+                b.evalJs(rawCode) { raw ->
+                    val ret = JSObject().put("ok", raw != null).put("result", raw ?: "")
+                    if (raw != null) {
+                        try {
+                            val s = raw.trim()
+                            if (s.startsWith("\"")) {
+                                val inner = org.json.JSONTokener(s).nextValue() as? String
+                                if (inner != null) ret.put("value", inner)
+                            } else {
+                                ret.put("value", raw)
+                            }
+                        } catch (_: Exception) {
+                        }
+                    }
+                    call.resolve(ret)
+                }
+            } catch (e: Exception) {
+                call.reject("JS를 실행하지 못했어요: ${e.message}")
+            }
+        }
+    }
+
     override fun handleOnDestroy() {
         try {
             browser?.close()
