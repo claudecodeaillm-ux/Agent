@@ -37,6 +37,46 @@ await Mono.scroll({ direction: "down" });   // up/down/left/right
 await Mono.goBack();
 ```
 
+### 현재 위치 (날씨·지역 컨텍스트)
+
+`MonoPlugin`이 `ACCESS_COARSE_LOCATION`·`ACCESS_FINE_LOCATION` 권한을 선언하고
+Capacitor 런타임 권한(`alias: "location"`)으로 첫 요청 때 한 번 허용 팝업을 띄웁니다.
+
+```js
+const Mono = window.Capacitor.Plugins.MonoPlugin;
+await Mono.hasLocationPermission();            // { granted } — 팝업 없이 확인
+await Mono.getLocation({});                     // 권한 없으면 1회 허용 팝업 → { ok, lat, lon, region }
+await Mono.getLocation({ silent: true });       // 앱 시작 시 조용한 갱신(팝업 없음)
+```
+
+웹의 `window.MonoWeather`가 이 결과를 받아 `wxFetch`(Open-Meteo)로 현재 위치 날씨를 조회하고,
+`contextText()`로 "사용자 현재 위치: 대전 서구 괴정동 (위도 …, 경도 …)" 같은 컨텍스트를
+AI 시스템 프롬프트에 자동 주입합니다. 위치 권한을 거부하면 서울 기준으로 안내하며 폴백합니다.
+
+## 인앱 네이티브 WebView 브라우저 (`MonoBrowser`)
+
+X-Frame-Options / CSP `frame-ancestors` 때문에 iframe 임베드가 막히는 사이트(m.soundcloud.com 등)를
+위해 앱의 인앱 브라우저는 `<iframe>` 대신 네이티브 Android `WebView`(`MonoBrowserPlugin`)를 씁니다.
+
+```js
+const B = window.Capacitor.Plugins.MonoBrowser;
+await B.openBrowser({ url, x, y, width, height, dpr });   // WebView 배치·열기(같은 URL 이면 재로드 안 함)
+await B.navigateBrowser({ url, x, y, width, height, dpr });
+await B.goBack(); await B.goForward(); await B.reload();
+await B.hideBrowser();      // 모달·채팅 탭에 가리지 않게 숨김
+await B.closeBrowser();     // 숨기고 제거
+await B.setBrowserBounds({ x, y, width, height, dpr });
+B.addListener("browserState", s => { /* url, title, canGoBack, canGoForward, loading, visible */ });
+```
+
+웹(`window.MonoBrowser`)은 웹 상단 바(`<` `>` `↻` `주소` `↗` `✕`) 아래 `#mono-browser-viewport`
+영역을 재서 네이티브 WebView 를 배치하고, 하단 플로팅 버튼(`화면 조작`·`초대`)을 가리지 않도록
+아래 끝을 그 위로 올립니다. 페이지 이동 시 URL·제목·뒤로/앞으로 가능 여부가 상단 바에 실시간으로
+동기화됩니다. 네이티브 플러그인이 없는 웹 브라우저에서는 기존 iframe 폴백을 그대로 씁니다.
+
+`WebView` 설정: JavaScript·DOM Storage·서드파티 쿠키 허용, WebView 표식을 뺀 모바일 Chrome UA,
+`mediaPlaybackRequiresUserGesture=false`, `intent://`·외부 스킴은 외부 앱으로 안전하게 넘김.
+
 피클 오버레이는 "다른 앱 위에 표시" 권한이 필요합니다. 없으면
 `showPickle`이 권한 설정 화면을 열고 `{ ok: false, overlay: false }`를 반환합니다.
 

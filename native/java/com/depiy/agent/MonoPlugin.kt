@@ -1,12 +1,20 @@
 package com.depiy.agent
 
+import android.Manifest
+import android.annotation.SuppressLint
 import android.app.Activity
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.graphics.PixelFormat
+import android.location.Geocoder
+import android.location.Location
+import android.location.LocationListener
+import android.location.LocationManager
 import android.net.Uri
 import android.os.Build
+import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
@@ -21,7 +29,10 @@ import com.getcapacitor.PluginCall
 import com.getcapacitor.PluginMethod
 import com.getcapacitor.annotation.ActivityCallback
 import com.getcapacitor.annotation.CapacitorPlugin
+import com.getcapacitor.annotation.Permission
+import com.getcapacitor.annotation.PermissionCallback
 import org.json.JSONArray
+import java.util.Locale
 
 /**
  * 모노드피 네이티브 플러그인.
@@ -37,7 +48,18 @@ import org.json.JSONArray
  *   await Mono.goBack();                        // { ok }
  *   await Mono.showPickle({ x: 540, y: 1200 }); // { ok, overlay: boolean }
  */
-@CapacitorPlugin(name = "MonoPlugin")
+@CapacitorPlugin(
+    name = "MonoPlugin",
+    permissions = [
+        Permission(
+            alias = "location",
+            strings = [
+                Manifest.permission.ACCESS_FINE_LOCATION,
+                Manifest.permission.ACCESS_COARSE_LOCATION
+            ]
+        )
+    ]
+)
 class MonoPlugin : Plugin() {
 
     private val main = Handler(Looper.getMainLooper())
@@ -548,6 +570,202 @@ class MonoPlugin : Plugin() {
     fun hideStatus(call: PluginCall) {
         MonoStatusOverlay.hide()
         call.resolve(JSObject().put("ok", true))
+    }
+
+    // ---- 현재 위치 (날씨·지역 컨텍스트용) ----
+
+    private fun hasLocationPermission(): Boolean {
+        val fine = context.checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED
+        val coarse = context.checkSelfPermission(Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED
+        return fine || coarse
+    }
+
+    /** 권한 팝업 없이 현재 위치 권한 보유 여부만 알려준다(앱 시작 시 조용한 갱신 판단용). */
+    @PluginMethod
+    fun hasLocationPermission(call: PluginCall) {
+        call.resolve(JSObject().put("granted", hasLocationPermission()))
+    }
+
+    /**
+     * 현재 위치와 지역 이름을 돌려준다.
+     * 첫 호출에서 위치 권한이 없으면 런타임 권한 팝업을 한 번 띄우고,
+     * 허용되면 LocationManager 로 좌표를 얻어 Geocoder(Locale.KOREAN)로 "대전 서구 괴정동" 같은
+     * 지역명을 만들어 { ok: true, lat, lon, region } 을 반환한다.
+     * silent=true 면 팝업 없이 { ok:false, permission:"denied" } 를 반환한다.
+     */
+    @PluginMethod
+    fun getLocation(call: PluginCall) {
+        if (!hasLocationPermission()) {
+            if (call.getBoolean("silent", false) == true) {
+                call.resolve(
+                    JSObject().put("ok", false).put("permission", "denied").put("silent", true)
+                        .put("message", "위치 권한이 아직 허용되지 않았어요.")
+                )
+                return
+            }
+            requestPermissionForAlias("location", call, "locationPermissionCallback")
+            return
+        }
+        resolveLocation(call)
+    }
+
+    @PermissionCallback
+    fun locationPermissionCallback(call: PluginCall) {
+        if (!hasLocationPermission()) {
+            call.resolve(
+                JSObject().put("ok", false).put("permission", "denied")
+                    .put("message", "위치 권한을 허용하지 않아 현재 위치를 알 수 없어요.")
+            )
+            return
+        }
+        resolveLocation(call)
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun lastKnownLocation(lm: LocationManager): Location? {
+        var best: Location? = null
+        try {
+            for (provider in lm.getProviders(true)) {
+                val loc = try {
+                    lm.getLastKnownLocation(provider)
+                } catch (_: Exception) {
+                    null
+                }
+                if (loc != null && (best == null || loc.time > best!!.time)) best = loc
+            }
+        } catch (_: Exception) {
+        }
+        return best
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun pickLocationProvider(lm: LocationManager): String? {
+        val providers = try {
+            lm.getProviders(true)
+        } catch (_: Exception) {
+            emptyList()
+        }
+        // 실내에서도 빠르게 잡히는 NETWORK 를 우선하고, 없으면 GPS 를 쓴다.
+        if (providers.contains(LocationManager.NETWORK_PROVIDER)) return LocationManager.NETWORK_PROVIDER
+        if (providers.contains(LocationManager.GPS_PROVIDER)) return LocationManager.GPS_PROVIDER
+        return providers.firstOrNull { it != LocationManager.PASSIVE_PROVIDER && it != "fused" }
+    }
+
+    private fun resolveLocation(call: PluginCall) {
+        val act = activity ?: return call.reject("액티비티를 찾을 수 없어요")
+        val lm = try {
+            act.getSystemService(Context.LOCATION_SERVICE) as LocationManager
+        } catch (e: Exception) {
+            call.resolve(
+                JSObject().put("ok", false).put("reason", "no_location_manager")
+                    .put("message", "이 기기에서 위치 서비스를 쓸 수 없어요.")
+            )
+            return
+        }
+        val cached = lastKnownLocation(lm)
+        val fresh = cached != null && System.currentTimeMillis() - cached.time <= 60_000L
+        if (fresh) {
+            finishLocation(call, cached!!)
+            return
+        }
+        val provider = pickLocationProvider(lm)
+        if (provider == null) {
+            if (cached != null) finishLocation(call, cached, stale = true)
+            else call.resolve(
+                JSObject().put("ok", false).put("reason", "no_location")
+                    .put("message", "켜져 있는 위치 공급자가 없어 현재 위치를 확인하지 못했어요.")
+            )
+            return
+        }
+        var done = false
+        var listenerRef: LocationListener? = null
+        val timeout = Runnable {
+            if (done) return@Runnable
+            done = true
+            try {
+                listenerRef?.let { lm.removeUpdates(it) }
+            } catch (_: Exception) {
+            }
+            val fallback = lastKnownLocation(lm) ?: cached
+            if (fallback != null) {
+                finishLocation(call, fallback, stale = true)
+            } else {
+                call.resolve(
+                    JSObject().put("ok", false).put("reason", "timeout")
+                        .put("message", "현재 위치를 확인하는 데 시간이 오래 걸려요.")
+                )
+            }
+        }
+        val listener = object : LocationListener {
+            override fun onLocationChanged(location: Location) {
+                if (done) return
+                done = true
+                main.removeCallbacks(timeout)
+                try {
+                    lm.removeUpdates(this)
+                } catch (_: Exception) {
+                }
+                finishLocation(call, location)
+            }
+
+            override fun onProviderEnabled(provider: String) {}
+            override fun onProviderDisabled(provider: String) {}
+
+            @Deprecated("Deprecated in Java")
+            override fun onStatusChanged(provider: String?, status: Int, extras: Bundle?) {}
+        }
+        listenerRef = listener
+        try {
+            lm.requestLocationUpdates(provider, 0L, 0f, listener, Looper.getMainLooper())
+            main.postDelayed(timeout, 6000L)
+        } catch (e: Exception) {
+            if (cached != null) {
+                finishLocation(call, cached, stale = true)
+            } else {
+                call.resolve(
+                    JSObject().put("ok", false).put("reason", "request_failed")
+                        .put("message", "위치를 요청하지 못했어요: ${e.message}")
+                )
+            }
+        }
+    }
+
+    /** 좌표를 Geocoder(Locale.KOREAN)로 역지오코딩해 { ok, lat, lon, region } 을 돌려준다. */
+    private fun finishLocation(call: PluginCall, loc: Location, stale: Boolean = false) {
+        val lat = loc.latitude
+        val lon = loc.longitude
+        val accuracy = if (loc.hasAccuracy()) loc.accuracy.toDouble() else -1.0
+        val timestamp = loc.time
+        val appCtx = context.applicationContext
+        Thread {
+            var region = ""
+            var geocoded = false
+            try {
+                @Suppress("DEPRECATION")
+                val addresses = Geocoder(appCtx, Locale.KOREAN).getFromLocation(lat, lon, 1)
+                val a = addresses?.firstOrNull()
+                if (a != null) {
+                    geocoded = true
+                    region = MonoBrowserUtils.regionText(
+                        a.adminArea, a.locality, a.subLocality, a.thoroughfare, a.featureName
+                    )
+                }
+            } catch (_: Exception) {
+            }
+            main.post {
+                val out = JSObject()
+                    .put("ok", true)
+                    .put("lat", lat)
+                    .put("lon", lon)
+                    .put("region", region)
+                    .put("geocoded", geocoded)
+                    .put("accuracy", accuracy)
+                    .put("source", if (stale) "lastKnown" else "live")
+                    .put("timestamp", timestamp)
+                if (region.isBlank()) out.put("regionNote", "지역 이름은 확인하지 못했어요.")
+                call.resolve(out)
+            }
+        }.start()
     }
 
     private fun showPickleOverlay(ctx: Context, targetX: Float, targetY: Float) {

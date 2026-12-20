@@ -13,6 +13,7 @@ class MainActivity : BridgeActivity() {
         // 플러그인은 super.onCreate 전에 등록해야 한다 (Capacitor 공식 문서).
         registerPlugin(MonoPlugin::class.java)
         registerPlugin(MonoWakePlugin::class.java)
+        registerPlugin(MonoBrowserPlugin::class.java)
         super.onCreate(savedInstanceState)
     }
 }

@@ -24,6 +24,9 @@ KOTLIN_VERSION = "2.0.21"
 PERMISSIONS = [
     "android.permission.SYSTEM_ALERT_WINDOW",
     "android.permission.POST_NOTIFICATIONS",
+    # 현재 위치 기반 날씨(첫 요청 때 1회 허용 팝업)
+    "android.permission.ACCESS_COARSE_LOCATION",
+    "android.permission.ACCESS_FINE_LOCATION",
     # 'hey mono' 웨이크워드/음성 명령용 마이크
     "android.permission.RECORD_AUDIO",
     "android.permission.MODIFY_AUDIO_SETTINGS",
