@@ -21,6 +21,7 @@ jobs:
         run: |
           cat src-parts/part-*.b64 | base64 -d | gunzip > www/index.html
           python3 scripts/mono_patch.py
+          python3 scripts/fast_patch.py
       - name: Install dependencies
         run: npm install
       - name: Add Android platform
